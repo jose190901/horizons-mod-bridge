@@ -1,0 +1,412 @@
+//! Comandos expostos ao frontend via `#[tauri::command]`.
+//!
+//! Todos retornam `Result<T, String>` (o Tauri serializa o erro como string
+//! rejeitada).
+//!
+//! ## Threading
+//!
+//! Os comandos sao SINCRONOS e, no Tauri v2, comandos sincronos rodam na
+//! thread principal. Por isso `scan_jars` faz IO bloqueante (hashing do jar e
+//! a inspecao Python, que pode levar segundos).
+//!
+//! TODO(fase-2): se a UI travar com jars grandes, mudar apenas a assinatura de
+//! `scan_jars` para `async fn` movendo o trabalho para
+//! `tauri::async_runtime::spawn_blocking(...)`. Isso exige o runtime async que
+//! o Tauri ja traz (nao adicionamos tokio explicitamente).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tauri::State;
+
+use crate::bridge_monitor::BridgeStatus;
+use crate::inspector;
+use crate::manifest::Route;
+use crate::process_manager::{self, KEY_JAVA_HOST, KEY_MINECRAFT};
+use crate::scanner;
+use crate::state::{log_key_bridge, AppState, AppStatus, ModEntry, ModState, SharedState};
+
+/// Chave de log do inspetor.
+pub const LOG_INSPECTOR: &str = "inspector";
+
+/// Resolve a raiz do projeto (usa `HORIZONS_PROJECT_ROOT`, o diretorio do
+/// executavel e o cwd — ver `inspector::resolve_project_root`).
+fn project_root_from(state: &AppState) -> Option<PathBuf> {
+    let from_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let resolved = inspector::resolve_project_root(from_exe.as_deref());
+    let mut slot = match state.project_root.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(root) = resolved {
+        *slot = Some(root.clone());
+        Some(root)
+    } else {
+        slot.clone()
+    }
+}
+
+/// `scan_jars(paths)` — inspeciona a lista de jars e devolve as entradas.
+///
+/// Aceita tambem diretorios: cada `.jar` de primeiro nivel e incluido.
+/// A inspecao e SEQUENCIAL (um inspetor por jar) para nao saturar a maquina;
+/// cada jar demora o tempo do Python.
+#[tauri::command]
+pub fn scan_jars(
+    paths: Vec<String>,
+    state: State<'_, SharedState>,
+) -> Result<Vec<ModEntry>, String> {
+    let shared: SharedState = state.inner().clone();
+    let root = project_root_from(shared.as_ref());
+
+    let settings = {
+        let guard = match shared.settings.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.clone()
+    };
+
+    let mut jar_paths: Vec<PathBuf> = Vec::new();
+    for raw in paths {
+        let path = PathBuf::from(&raw);
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path();
+                    if candidate
+                        .extension()
+                        .map(|e| e.eq_ignore_ascii_case("jar"))
+                        .unwrap_or(false)
+                    {
+                        jar_paths.push(candidate);
+                    }
+                }
+            }
+        } else {
+            jar_paths.push(path);
+        }
+    }
+    jar_paths.sort();
+    jar_paths.dedup();
+
+    let mut entries: Vec<ModEntry> = Vec::with_capacity(jar_paths.len());
+    for jar in jar_paths {
+        let mut entry = inspector::inspect_jar_to_entry(&jar, root.as_deref(), &settings);
+
+        // Completa o sha256 local mesmo quando o inspetor falhou (a UI usa isso
+        // como chave de identidade) e registra motivo da falha no log.
+        if entry.sha256.is_none() {
+            if let Ok(hash) = scanner::sha256_file(&jar) {
+                entry.sha256 = Some(hash);
+            }
+        }
+
+        if entry.state != ModState::Ready {
+            // Fallback: heuristicamente le o ZIP em processo para nao deixar a
+            // UI vazia quando o Python esta ausente.
+            if let Ok(summary) = scanner::summarize_jar(&jar) {
+                let decision = scanner::heuristic_route(&summary);
+                if entry.manifest.is_none() {
+                    entry.reasons = decision.reasons;
+                    entry.confidence = decision.confidence;
+                    entry.route = route_from_str(decision.route);
+                    entry.state = ModState::InspectionFailed;
+                }
+                shared.push_log(
+                    LOG_INSPECTOR,
+                    format!(
+                        "[fallback] {}: {} classes, loaders {:?}, rota heuristica {} ({:.0}%)",
+                        jar.display(),
+                        summary.class_count,
+                        scanner::loaders_summary(&summary),
+                        decision.route,
+                        decision.confidence * 100.0
+                    ),
+                );
+            }
+            shared.push_log(
+                LOG_INSPECTOR,
+                format!(
+                    "[inspetor] {}: {}",
+                    jar.display(),
+                    entry
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "falha desconhecida".to_string())
+                ),
+            );
+        } else {
+            shared.push_log(
+                LOG_INSPECTOR,
+                format!(
+                    "[inspetor] {}: rota={} confianca={:.0}%",
+                    jar.display(),
+                    entry.route.label_pt_br(),
+                    entry.confidence * 100.0
+                ),
+            );
+        }
+
+        entries.push(entry);
+    }
+
+    {
+        let mut mods = match shared.mods.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mods.extend(entries.iter().cloned());
+    }
+
+    Ok(entries)
+}
+
+/// Converte a string da heuristica para `Route`.
+pub fn route_from_str(raw: &str) -> Route {
+    match raw {
+        "assets_only" => Route::AssetsOnly,
+        "bridge" => Route::Bridge,
+        "rust_port" => Route::RustPort,
+        _ => Route::ManualReview,
+    }
+}
+
+/// `get_status()` — snapshot consolidado para a UI.
+#[tauri::command]
+pub fn get_status(state: State<'_, SharedState>) -> Result<AppStatus, String> {
+    let shared: SharedState = state.inner().clone();
+    let root = project_root_from(shared.as_ref());
+
+    let minecraft = process_manager::status_of(&shared, KEY_MINECRAFT);
+    let java_host = process_manager::status_of(&shared, KEY_JAVA_HOST);
+
+    let bridge = {
+        // Se ainda nao ha sessao, deriva um status util do que ja sabemos.
+        let current = match shared.bridge.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        if current.port.is_some() || current.connected {
+            current
+        } else {
+            let ready_lines = process_manager::read_bridge_lines(&shared);
+            let port = ready_lines
+                .iter()
+                .rev()
+                .find_map(|line| process_manager::parse_bridge_ready_port(line));
+            match port {
+                Some(p) => BridgeStatus::waiting_for_flatbuffers(p),
+                None => BridgeStatus::disconnected(),
+            }
+        }
+    };
+
+    let mod_count = match shared.mods.lock() {
+        Ok(g) => g.len(),
+        Err(p) => p.into_inner().len(),
+    };
+
+    let bridge_lines = process_manager::read_bridge_lines(&shared);
+
+    Ok(AppStatus {
+        minecraft,
+        java_host,
+        bridge,
+        mod_count,
+        supported_schema_version: crate::state::supported_schema_version(),
+        project_root: root.map(|p| p.display().to_string()),
+        bridge_lines,
+    })
+}
+
+/// `start_minecraft()` — inicia o cliente Rust.
+#[tauri::command]
+pub fn start_minecraft(
+    state: State<'_, SharedState>,
+) -> Result<String, String> {
+    let shared: SharedState = state.inner().clone();
+    let root = project_root_from(shared.as_ref());
+    let settings = {
+        let guard = match shared.settings.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.clone()
+    };
+
+    let binary = process_manager::resolve_minecraft_binary(
+        root.as_deref(),
+        settings.minecraft_binary.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let started = process_manager::start_minecraft(&shared, &binary, &[])
+        .map_err(|e| e.to_string())?;
+
+    Ok(format!(
+        "Minecraft iniciado (pid {}).",
+        started
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "desconhecido".to_string())
+    ))
+}
+
+/// `stop_minecraft()` — encerra o cliente Rust.
+#[tauri::command]
+pub fn stop_minecraft(state: State<'_, SharedState>) -> Result<String, String> {
+    let shared: SharedState = state.inner().clone();
+    match process_manager::stop_process(&shared, KEY_MINECRAFT) {
+        Ok(code) => Ok(format!(
+            "Minecraft encerrado (codigo de saida: {}).",
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "sem codigo".to_string())
+        )),
+        Err(process_manager::ProcessError::NotRunning { .. }) => {
+            Err("O Minecraft nao esta em execucao.".to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `start_java_host()` — inicia o host Java da ponte.
+///
+/// Erro claro se `java` nao estiver no PATH (ver `resolve_java`).
+#[tauri::command]
+pub fn start_java_host(state: State<'_, SharedState>) -> Result<String, String> {
+    let shared: SharedState = state.inner().clone();
+    let root = project_root_from(shared.as_ref());
+    let settings = {
+        let guard = match shared.settings.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.clone()
+    };
+
+    let (java_binary, host_jar) = process_manager::resolve_java(
+        settings.java_binary.as_deref(),
+        root.as_deref(),
+        settings.java_host_jar.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let extra = process_manager::java_host_extra_args(&settings);
+    let started = process_manager::start_java_host(&shared, &java_binary, &host_jar, &extra)
+        .map_err(|e| e.to_string())?;
+
+    // Limpa linhas antigas de READY para que a proxima descoberta seja da
+    // sessao atual.
+    match shared.bridge_lines.lock() {
+        Ok(mut guard) => guard.clear(),
+        Err(p) => p.into_inner().clear(),
+    }
+    shared.push_log(
+        &log_key_bridge(),
+        "Aguardando HORIZONS-BRIDGE-READY no stdout do host Java...".to_string(),
+    );
+
+    Ok(format!(
+        "Host Java iniciado (pid {}). Aguardando HORIZONS-BRIDGE-READY.",
+        started
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "desconhecido".to_string())
+    ))
+}
+
+/// `stop_java_host()` — encerra o host Java.
+#[tauri::command]
+pub fn stop_java_host(state: State<'_, SharedState>) -> Result<String, String> {
+    let shared: SharedState = state.inner().clone();
+    match process_manager::stop_process(&shared, KEY_JAVA_HOST) {
+        Ok(code) => {
+            let mut bridge = match shared.bridge.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *bridge = BridgeStatus::disconnected();
+            drop(bridge);
+            Ok(format!(
+                "Host Java encerrado (codigo de saida: {}).",
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "sem codigo".to_string())
+            ))
+        }
+        Err(process_manager::ProcessError::NotRunning { .. }) => {
+            Err("O host Java nao esta em execucao.".to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `read_bridge_log()` — linhas de log dos streams gerenciados.
+///
+/// `stream` opcional: `"minecraft"`, `"java_host"`, `"bridge"`, `"inspector"`
+/// ou `"all"` (padrao). Cada linha ja vem prefixada com o stream.
+#[tauri::command]
+pub fn read_bridge_log(
+    stream: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<Vec<String>, String> {
+    let shared: SharedState = state.inner().clone();
+    let requested = stream.unwrap_or_else(|| "all".to_string());
+    let streams: Vec<String> = match requested.as_str() {
+        "all" => vec![
+            "minecraft".to_string(),
+            "java_host".to_string(),
+            "bridge".to_string(),
+            LOG_INSPECTOR.to_string(),
+        ],
+        other => vec![process_manager::stream_for_key(other)],
+    };
+
+    let mut out = Vec::new();
+    for name in streams {
+        for line in shared.read_log(&name) {
+            out.push(format!("[{}] {}", name, line));
+        }
+    }
+    Ok(out)
+}
+
+/// `reset_mods()` — limpa a lista de jars inspecionados (util na UI).
+#[tauri::command]
+pub fn reset_mods(state: State<'_, SharedState>) -> Result<(), String> {
+    let shared: SharedState = state.inner().clone();
+    let mut mods = match shared.mods.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    mods.clear();
+    Ok(())
+}
+
+/// `list_bridge_lines()` — linhas HORIZONS-BRIDGE-READY vistas.
+#[tauri::command]
+pub fn list_bridge_lines(state: State<'_, SharedState>) -> Result<Vec<String>, String> {
+    let shared: SharedState = state.inner().clone();
+    Ok(process_manager::read_bridge_lines(&shared))
+}
+
+/// Garante que `Arc<AppState>` e o tipo aceito por `State`.
+#[allow(dead_code)]
+fn _assert_state_alias(shared: &Arc<AppState>) -> SharedState {
+    Arc::clone(shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_routes() {
+        assert_eq!(route_from_str("assets_only"), Route::AssetsOnly);
+        assert_eq!(route_from_str("bridge"), Route::Bridge);
+        assert_eq!(route_from_str("rust_port"), Route::RustPort);
+        assert_eq!(route_from_str("qualquer"), Route::ManualReview);
+    }
+}

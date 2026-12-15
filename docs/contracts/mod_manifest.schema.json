@@ -1,0 +1,415 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://horizons.local/contracts/mod_manifest.schema.json",
+  "title": "Horizons Mod Manifest",
+  "description": "Contrato canonico produzido pelo Chat 1 (Inspetor de JAR) e consumido pelo Chat 2 (Ponte Java-Rust) e Chat 3 (Conversor Rust). Formato padrao: um arquivo por .jar inspecionado (kind='jar'). Para modpacks, kind='modpack_index' agrega os manifests filhos. Versionado por schema_version; qualquer mudanca incompativel incrementa a major.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "manifest_id",
+    "generated_at",
+    "kind"
+  ],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "description": "Discrimina a forma do documento. 'jar' = manifest de um unico jar (campos source/mod/target_decision/content obrigatorios). 'modpack_index' = agregado de modpack, referencia manifests filhos por hash.",
+      "enum": ["jar", "modpack_index"],
+      "default": "jar"
+    },
+    "modpack": {
+      "type": "object",
+      "description": "Presente somente quando kind='modpack_index'.",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "jar_count": { "type": "integer", "minimum": 0 },
+        "entries": {
+          "type": "array",
+          "description": "Manifests filhos. local_path e sha256 permitem ao launcher reencontrar o arquivo.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["manifest_id", "sha256"],
+            "properties": {
+              "manifest_id": { "type": "string", "format": "uuid" },
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "local_path": { "type": "string", "description": "Caminho RELATIVO ao diretorio do modpack. Nunca absoluto." },
+              "route": { "enum": ["assets_only", "bridge", "rust_port", "manual_review"] }
+            }
+          }
+        }
+      }
+    },
+    "schema_version": {
+      "type": "string",
+      "description": "Versao semantica do contrato. Chats 2 e 3 DEVEM rejeitar majors desconhecidas.",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "examples": ["1.0.0"]
+    },
+    "manifest_id": {
+      "type": "string",
+      "description": "UUID estavel do manifest (nao do jar). Usado para reconciliar re-inspecoes.",
+      "format": "uuid"
+    },
+    "generated_at": {
+      "type": "string",
+      "description": "Instante UTC (RFC 3339) em que a inspecao terminou.",
+      "format": "date-time"
+    },
+    "producer": {
+      "type": "object",
+      "description": "Quem gerou o manifest. Permite detectar manifests de versoes diferentes do inspetor.",
+      "additionalProperties": false,
+      "properties": {
+        "tool": { "type": "string", "examples": ["horizons-inspector"] },
+        "version": { "type": "string" },
+        "profile": { "type": "string", "description": "Perfil de analise usado (fast|full)." }
+      }
+    },
+    "source": {
+      "type": "object",
+      "description": "Identidade e integridade do artefato de entrada.",
+      "additionalProperties": false,
+      "properties": {
+        "file_name": { "type": "string", "minLength": 1 },
+        "sha256": {
+          "type": "string",
+          "description": "SHA-256 do arquivo .jar original. Chave de cache para Chats 2 e 3.",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "entry_count": { "type": "integer", "minimum": 0 }
+      },
+      "allOf": [
+        {
+          "description": "file_name e sha256 so obrigatorios quando o manifest descreve um jar verificado. Manifests de agregacao (modpack) podem omiti-los.",
+          "if": { "required": ["size_bytes"] },
+          "then": { "required": ["file_name", "sha256"] }
+        }
+      ]
+    },
+    "mod": {
+      "type": "object",
+      "description": "Metadados normalizados, independente do loader de origem.",
+      "additionalProperties": false,
+      "required": ["id", "loaders"],
+      "properties": {
+        "id": { "type": "string", "description": "Mod ID declarado (fabric.mod.json: id / mods.toml: modId)." },
+        "name": { "type": "string" },
+        "version": {
+          "type": "string",
+          "description": "Opcional: o manifest embute a versao via strings (ex.: ${file.jarVersion}) em muitos jars antigos, então a ausencia e valida e deve gerar um warning."
+        },
+        "description": { "type": "string" },
+        "authors": { "type": "array", "items": { "type": "string" } },
+        "license": { "type": "string" },
+        "homepage": { "type": "string" },
+        "loaders": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Loaders detectados. Pode haver mais de um se o jar for multi-loader.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["loader", "metadata_file"],
+            "properties": {
+              "loader": { "enum": ["fabric", "forge", "neoforge", "quilt", "unknown"] },
+              "metadata_file": {
+                "type": "string",
+                "description": "Caminho no jar de origem.",
+                "examples": ["fabric.mod.json", "META-INF/mods.toml", "META-INF/neoforge.mods.toml"]
+              },
+              "loader_version_range": { "type": "string" },
+              "entrypoints": {
+                "type": "array",
+                "description": "Classes de entrada declaradas pelo mod.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "class"],
+                  "properties": {
+                    "kind": { "type": "string", "examples": ["main", "client", "server", "mod"] },
+                    "class": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "minecraft_version_range": {
+          "type": "string",
+          "description": "Faixa original declarada pelo mod (semantica do loader, NAO reinterpretada)."
+        },
+        "environment": {
+          "type": "string",
+          "description": "fabric.mod.json: environment; mods.toml: side. Normalizado para client/server/*.",
+          "enum": ["client", "server", "*", "unknown"]
+        },
+        "dependencies": {
+          "type": "array",
+          "description": "Dependencias declaradas. Chat 2 usa isto para resolver o classpath da ponte.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mod_id", "kind"],
+            "properties": {
+              "mod_id": { "type": "string" },
+              "version_range": { "type": "string" },
+              "kind": {
+                "description": "obrigatoria = requires; opcional = optional/suggests; embutida = bundled/jar-in-jar.",
+                "enum": ["required", "optional", "bundled", "discouraged", "incompatible", "unknown"]
+              }
+            }
+          }
+        },
+        "nested_jars": {
+          "type": "array",
+          "description": "Jars embutidos (Jar-in-Jar / JiJ). Devem ser inspecionados recursivamente pelo Chat 1.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256"],
+            "properties": {
+              "path": { "type": "string" },
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+            }
+          }
+        }
+      }
+    },
+    "target_decision": {
+      "type": "object",
+      "description": "VEREDITO DA ROTEADORA. E o campo que decide o destino do mod nas tres trilhas.",
+      "additionalProperties": false,
+      "required": ["route", "confidence", "reasons"],
+      "properties": {
+        "route": {
+          "type": "string",
+          "description": "assets_only = empacotamento direto; bridge = ponte Java; rust_port = conversao para Rust; manual_review = ambiguo demais para rotear automaticamente.",
+          "enum": ["assets_only", "bridge", "rust_port", "manual_review"]
+        },
+        "confidence": {
+          "type": "number",
+          "description": "Confianca do veredito em [0,1]. Abaixo de 0.7 o launcher deve exibir revisao manual.",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "reasons": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Justificativa legivel por humano para o veredito.",
+          "items": { "type": "string" }
+        },
+        "signals": {
+          "type": "object",
+          "description": "Sinais objetivos que a roteadora considerou. Chats 2 e 3 podem rever o veredito com estes dados.",
+          "additionalProperties": false,
+          "properties": {
+            "has_classes": { "type": "boolean" },
+            "class_count": { "type": "integer", "minimum": 0 },
+            "mixin_count": { "type": "integer", "minimum": 0 },
+            "redirects_rendering": { "type": "boolean", "description": "Detecta imports de com.mojang.blaze3d / net.minecraft.client.gui / render." },
+            "uses_native_code": { "type": "boolean", "description": "Presenca de .dll/.so/.dylib no jar." },
+            "uses_reflection_or_asm": { "type": "boolean" },
+            "only_recipes_and_textures": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "content": {
+      "type": "object",
+      "description": "Inventario de conteudo extraido, por categoria. Caminhos sao relativos a raiz do jar.",
+      "additionalProperties": false,
+      "required": ["assets", "data", "classes", "mixins", "native", "other"],
+      "properties": {
+        "assets": {
+          "type": "object",
+          "description": "Recursos do namespace assets/ (texturas, modelos, sons, lang, blockstates). Subchaves alem das nomeadas aqui (ex.: particle, shaders, textures/mob_effect) sao permitidas para nao quebrar mods novos; os itens desconhecidos vao para 'other'.",
+          "additionalProperties": false,
+          "properties": {
+            "textures": { "type": "array", "items": { "type": "string" } },
+            "models": { "type": "array", "items": { "type": "string" } },
+            "sounds": { "type": "array", "items": { "type": "string" } },
+            "lang": { "type": "array", "items": { "type": "string" } },
+            "blockstates": { "type": "array", "items": { "type": "string" } },
+            "other": { "type": "array", "items": { "type": "string" } },
+            "counts": {
+              "type": "object",
+              "description": "Contagem agregada por categoria (calculada, nao derivada manualmente).",
+              "additionalProperties": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "patternProperties": {
+            "^(?!textures$|models$|sounds$|lang$|blockstates$|other$|counts$)[A-Za-z0-9_.\\-]+$": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Categoria adicional descoberta pelo inspetor."
+            }
+          }
+        },
+        "data": {
+          "type": "object",
+          "description": "Datapack content do namespace data/.",
+          "additionalProperties": false,
+          "properties": {
+            "recipes": { "type": "array", "items": { "type": "string" } },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "loot_tables": { "type": "array", "items": { "type": "string" } },
+            "advancements": { "type": "array", "items": { "type": "string" } },
+            "other": { "type": "array", "items": { "type": "string" } },
+            "counts": {
+              "type": "object",
+              "additionalProperties": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "patternProperties": {
+            "^(?!recipes$|tags$|loot_tables$|advancements$|other$|counts$)[A-Za-z0-9_.\\-]+$": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Categoria adicional descoberta pelo inspetor."
+            }
+          }
+        },
+        "classes": {
+          "type": "object",
+          "description": "Inventario de bytecode. NAO inclui o conteudo descompilado (isso e artefato do Chat 3).",
+          "additionalProperties": false,
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "packages": {
+              "type": "array",
+              "description": "Agregacao por pacote — e assim que Chat 1 divide trabalho entre subagentes.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["package"],
+                "properties": {
+                  "package": { "type": "string" },
+                  "class_count": { "type": "integer", "minimum": 0 },
+                  "class_names": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            },
+            "entry_points": { "type": "array", "items": { "type": "string" } }
+          },
+          "anyOf": [
+            { "required": ["total"] },
+            { "required": ["packages"] }
+          ]
+        },
+        "mixins": {
+          "type": "object",
+          "description": "Mapeamento de mixins: e a informacao mais critica para o Chat 2 e o Chat 3.",
+          "additionalProperties": false,
+          "properties": {
+            "configs": {
+              "type": "array",
+              "description": "Arquivos *.mixins.json encontrados.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["file"],
+                "properties": {
+                  "file": { "type": "string" },
+                  "package": { "type": "string" },
+                  "min_version": { "type": "string" },
+                  "compatibility_level": { "type": "string" },
+                  "mixins": { "type": "array", "items": { "type": "string" } },
+                  "client": { "type": "array", "items": { "type": "string" } },
+                  "server": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            },
+            "targets": {
+              "type": "array",
+              "description": "Classes do Minecraft alvo de @Mixin, com o nivel de risco de traduzir para Rust.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target_class", "mixins"],
+                "properties": {
+                  "target_class": { "type": "string", "examples": ["net.minecraft.client.gui.screens.Screen"] },
+                  "mixins": { "type": "array", "items": { "type": "string" } },
+                  "injection_types": {
+                    "type": "array",
+                    "items": { "enum": ["inject", "redirect", "modify_arg", "modify_variable", "overwrite", "accessor", "invoker", "unknown"] }
+                  },
+                  "risk": { "enum": ["low", "medium", "high"] }
+                }
+              }
+            },
+            "injection_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "native": {
+          "type": "object",
+          "description": "Bibliotecas nativas embutidas. Bloqueiam a conversao para Rust ate serem recompiladas.",
+          "additionalProperties": false,
+          "properties": {
+            "libraries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "path": { "type": "string" },
+                  "platform": { "type": "string", "examples": ["windows-x64", "linux-x64", "macos-arm64", "unknown"] }
+                }
+              }
+            }
+          }
+        },
+        "other": {
+          "type": "array",
+          "description": "Entradas nao classificadas, para o launcher exibir auditoria.",
+          "items": { "type": "string" }
+        }
+      },
+      "anyOf": [
+        { "required": ["assets"] },
+        { "required": ["data"] },
+        { "required": ["classes"] },
+        { "required": ["mixins"] },
+        { "required": ["native"] }
+      ]
+    },
+    "warnings": {
+      "type": "array",
+      "description": "Problemas nao fatais da inspecao (metadata ausente, mixin ilegivel, classe de bytecode invalida).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string", "examples": ["METADATA_MISSING", "MIXIN_UNPARSEABLE", "CLASS_INVALID", "VERSION_PLACEHOLDER"] },
+          "message": { "type": "string" },
+          "location": { "type": "string", "description": "Caminho no jar ou classe afetada." }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "Manifest de jar: campos de conteudo sao obrigatorios.",
+      "if": { "properties": { "kind": { "const": "jar" } }, "required": ["kind"] },
+      "then": { "required": ["source", "mod", "target_decision", "content"] }
+    },
+    {
+      "description": "Indice de modpack: exige a secao modpack e proibe conteudo de jar unico.",
+      "if": { "properties": { "kind": { "const": "modpack_index" } }, "required": ["kind"] },
+      "then": {
+        "required": ["modpack"],
+        "not": { "anyOf": [{ "required": ["target_decision"] }, { "required": ["content"] }] }
+      }
+    }
+  ],
+  "$defs": {
+    "semver_range": {
+      "type": "string",
+      "description": "Faixa de versao no formato do loader de origem.",
+      "examples": [">=1.20.1 <1.21", "[1.20,1.21)", "*"]
+    }
+  }
+}

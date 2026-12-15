@@ -1,0 +1,47 @@
+{
+  "kind": "modpack_index",
+  "schema_version": "1.0.0",
+  "manifest_id": "7ddf139d-fd05-4997-b0ab-336abaa71591",
+  "generated_at": "2026-12-15T22:30:52Z",
+  "producer": {
+    "tool": "horizons-inspector",
+    "version": "1.0.0",
+    "profile": "full"
+  },
+  "modpack": {
+    "name": "modpack",
+    "jar_count": 5,
+    "entries": [
+      {
+        "manifest_id": "13bfe8b7-3b87-498b-9dd3-7d0a163e38fa",
+        "sha256": "96ddfc610b0f005cbfe8b351e2d52bddab16011597c5214db855e668f9ea62b7",
+        "local_path": "jars/assets_only.jar.manifest.json",
+        "route": "assets_only"
+      },
+      {
+        "manifest_id": "62c3cfaa-67bc-4f48-9ec9-44f8546e7cc5",
+        "sha256": "53d6a7b8fb031c05a0c1245c03b430e41ab3e6f08ce62979907b76d19612301d",
+        "local_path": "jars/corrupt_class.jar.manifest.json",
+        "route": "manual_review"
+      },
+      {
+        "manifest_id": "fe70fa2f-33ee-4b26-afb0-c47e6da68a6b",
+        "sha256": "8a49ae39ff594d5ea36a963fbd16cfb18cee113f6ebf2289e6a0d96618159d59",
+        "local_path": "jars/fabric_mod.jar.manifest.json",
+        "route": "bridge"
+      },
+      {
+        "manifest_id": "3d90a702-d46d-46a5-9317-486ea0dbc377",
+        "sha256": "b6124008bae42dae4457bc5d8c108f7c08081d2f621a82cc95cd851aabcef840",
+        "local_path": "jars/forge_mod.jar.manifest.json",
+        "route": "bridge"
+      },
+      {
+        "manifest_id": "f4888ead-e54c-4651-93cf-2faaa591a0c9",
+        "sha256": "e18d99da410bae547449b5c0943882028d51de6c72433e838042f530d6562fe2",
+        "local_path": "jars/server_port.jar.manifest.json",
+        "route": "rust_port"
+      }
+    ]
+  }
+}

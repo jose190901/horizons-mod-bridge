@@ -1,0 +1,39 @@
+# bridge/receiver/Cargo.toml
+# Receptor Rust da ponte Java <-> Rust (Horizons).
+#
+# Estado: ESQUELETO. Nao foi compilado nem testado (cargo/rustc ausentes e sem rede).
+#
+# Dependencias: NENHUMA, de proposito.
+#   - O CRC-32/ISO-HDLC e implementado inline em src/framing.rs (tabela `const fn` sobre o
+#     polinomio refletido 0xEDB88320), equivalente a zlib/java.util.zip.CRC32.
+#     Isso evita `crc32fast` (que exigiria rede para baixar do crates.io).
+#   - O framing usa apenas `std::io::{Read, Write}`.
+#   - FlatBuffers: quando houver rede/flatc, adicionar `flatbuffers = "24"` (ou a versao
+#     compativel) em [dependencies] e usar o codigo gerado por `flatc --rust`.
+#
+# Build/corrida esperados (quando houver toolchain):
+#   cargo test                       # o teste do CRC deve imprimir 0xCBF43926
+#   cargo run -- <porta> <token-hex>
+
+[package]
+name = "horizons-bridge-receiver"
+version = "0.1.0"
+edition = "2021"
+description = "Receptor Rust da ponte IPC Java <-> Rust do Horizons (esqueleto)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Binario unico: src/main.rs (com modulos error.rs, framing.rs, proto.rs)
+[[bin]]
+name = "horizons-receiver"
+path = "src/main.rs"
+
+[dependencies]
+# Vazio de proposito. Ver comentario acima.
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Nao abortar em panic: um panic no receptor pode ser recuperado pelo launcher.
+panic = "unwind"

@@ -1,0 +1,56 @@
+[package]
+name = "horizons-launcher"
+version = "0.1.0"
+description = "Launcher do projeto Horizons"
+authors = ["Horizons Team"]
+edition = "2021"
+rust-version = "1.77"
+
+# Este crate NAO declara [workspace], portanto e um pacote independente
+# (standalone) mesmo que o diretorio pai ganhe um workspace: ele simplesmente
+# nao e membro dele. Para incluir o launcher em um workspace no futuro,
+# adicione `members = ["launcher/src-tauri"]` (ou um `exclude`) na raiz.
+
+[lib]
+# Biblioteca interna com a logica testavel (manifest, framing, etc.).
+# O binario fica em main.rs.
+name = "horizons_launcher_lib"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "horizons-launcher"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Tauri v2 (estavel). Sem async runtime proprio: os comandos sao sincronos e o
+# backend usa std::process/std::thread.
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Hash dos jars. sha2 0.10 e a linha estavel conhecida; ver README
+# ("Verificacao") — sem rede nao foi possivel confirmar a resolucao.
+sha2 = "0.10"
+
+# Leitura de .jar (ZIP) em processo. 0.6 e a linha estavel conhecida; o codigo
+# usa apenas APIs estaveis desde a 0.5.
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+
+[features]
+# `custom-protocol` e ligado pelo `tauri build`; nao mexer.
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+incremental = true
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+# NOTA: nao usamos `panic = "abort"` — a combinacao com o webview do Tauri nao
+# pode ser testada neste ambiente (sem cargo) e o ganho e marginal.

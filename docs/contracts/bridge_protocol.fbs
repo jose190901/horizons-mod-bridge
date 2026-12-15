@@ -1,0 +1,237 @@
+// docs/contracts/bridge_protocol.fbs
+//
+// CONTRATO IPC — Ponte Java <-> Rust (Horizons)
+// Autoridade: Chat 2 (Ponte). Consumidores: Launcher (Chat 1) e Conversor Rust (Chat 3).
+//
+// ESTADO: especificacao somente. Gerar codigo exige `flatc` (nao instalado neste ambiente).
+//   flatc --cpp --java --rust bridge_protocol.fbs
+//
+// TRANSPORTE (ver docs/contracts/bridge_transport.md):
+//   Uniao TCP: 127.0.0.1:<porta-efemera>, loopback apenas, porta repassada ao Rust
+//   via stdout do host Java na forma  HORIZONS-BRIDGE-READY {"port":N,"token":"..."}
+//   Framing FlatBuffers: [uint LE tamanho do payload][payload][uint LE checksum CRC32]
+//   O tamanho NAO inclui o proprio prefixo nem o checksum. Max payload: 4 MiB.
+//
+// DIRECAO: todo schema que aceita resposta declara request_id. O receptor ECOA o
+// request_id. Timeout padrao 5000 ms; apos timeout, o pedido e considerado morto.
+
+namespace horizons.bridge;
+
+/// Versao do protocolo. Major diferente = incompativel; o Rust deve recusar a conexao.
+table ProtocolVersion {
+  major:ushort = 1;
+  minor:ushort = 0;
+}
+
+/// Mensagem de abertura. OBRIGATORIA e primeira em ambos os sentidos.
+table Hello {
+  version:ProtocolVersion;
+  /// Identifica o lado. "host-java" | "launcher-rust"
+  role:string (required);
+  /// Token de sessao emitido pelo processo pai; o Rust verifica antes de aceitar.
+  session_token:string (required);
+  /// Nome e versao do Minecraft carregado pelo host Java (ex.: "1.20.1").
+  minecraft_version:string;
+  /// Loader em execucao no host Java.
+  loader:string;
+}
+
+/// Ack do Hello. Se ok = false, o receptor DEVE fechar o socket imediatamente.
+table HelloAck {
+  ok:bool = false;
+  version:ProtocolVersion;
+  reject_reason:string;
+}
+
+// ---------------------------------------------------------------------------
+// CICLO DE VIDA DO HOST
+// ---------------------------------------------------------------------------
+
+enum HostState : byte {
+  Starting = 0,
+  /// Carregando classes do Minecraft. Nenhum pedido de jogo e valido ainda.
+  LoadingWorld = 1,
+  Running = 2,
+  Paused = 3,
+  Stopping = 4,
+  Crashed = 5,
+  Stopped = 6
+}
+
+table StateChanged {
+  state:HostState;
+  /// Progresso [0,1] durante LoadingWorld. Ignorado nos demais estados.
+  progress:float = 0.0;
+  detail:string;
+}
+
+/// Heartbeat. Se o Rust nao receber Heartbeat dentro de heartbeat_timeout_ms,
+/// marca o host como unresponsive e nao envia novos pedidos.
+table Heartbeat {
+  /// Milissegundos desde o inicio do host Java.
+  uptime_ms:ulong;
+  /// Ticks de jogo processados. Detector de travamento do thread principal.
+  tick_count:ulong;
+  /// Profundidade da fila de pedidos pendentes no lado Java.
+  pending_requests:uint;
+}
+
+// ---------------------------------------------------------------------------
+// ESTADO DO MUNDO
+// ---------------------------------------------------------------------------
+
+table Vec3 {
+  x:float;
+  y:float;
+  z:float;
+}
+
+/// Posicao e rotacao completas de uma entidade.
+table Transform {
+  position:Vec3;
+  /// Graus. yaw = rotacao horizontal, pitch = vertical.
+  yaw:float;
+  pitch:float;
+  /// Identificador do mundo/dimensao (ex.: "minecraft:overworld").
+  dimension:string;
+}
+
+enum ConnectionStatus : byte {
+  Disconnected = 0,
+  Connecting = 1,
+  Connected = 2,
+  Play = 3
+}
+
+table PlayerInfo {
+  name:string (required);
+  uuid:string;
+  health:float;
+  /// Identificador do item na mao principal (ex.: "minecraft:stone").
+  held_item:string;
+  connection:ConnectionStatus = Disconnected;
+}
+
+/// Snapshot periodico do mundo. Nao e a fonte de verdade do jogo — e telemetria
+/// para o launcher exibir e para o Rust reconciliar estado.
+table WorldSnapshot {
+  sequence:ulong;
+  /// Segundos de tempo de jogo do mundo.
+  game_time:ulong;
+  player:PlayerInfo;
+  transform:Transform;
+  loaded_chunk_count:uint;
+  entity_count:uint;
+  /// Taxa de ticks medidos na ultima janela (ideal 20.0).
+  tps:float;
+}
+
+// ---------------------------------------------------------------------------
+// ENTRADA DO USUARIO (Rust -> Java)
+// ---------------------------------------------------------------------------
+
+table InputCommand {
+  /// Eco por quem recebe para correlacionar com latencia.
+  request_id:ulong;
+  /// Identificador do jogador local.
+  player_uuid:string;
+  /// Nome da acao (ex.: "move_forward", "attack", "use_item", "jump").
+  action:string (required);
+  /// true = pressionar/iniciar, false = soltar/finalizar.
+  pressed:bool = false;
+  /// Intensidade [0,1] para eixos analogicos e scroll.
+  magnitude:float = 0.0;
+}
+
+table ChatMessage {
+  request_id:ulong;
+  player_uuid:string;
+  text:string (required);
+}
+
+// ---------------------------------------------------------------------------
+// COMANDOS DE ALTO NIVEL (Launcher -> Java)
+// ---------------------------------------------------------------------------
+
+table Command {
+  request_id:ulong;
+  /// Nome do comando (ex.: "world.load", "world.save", "player.teleport").
+  name:string (required);
+  /// Argumentos serializados em JSON. Mantido como string para nao acoplar
+  /// o protocolo binario ao schema de cada comando individual.
+  args_json:string;
+}
+
+table CommandResult {
+  request_id:ulong;
+  success:bool = false;
+  /// Payload de sucesso em JSON. Vazio quando success = false.
+  result_json:string;
+  error_code:string;
+  error_message:string;
+}
+
+// ---------------------------------------------------------------------------
+// EVENTOS DE JOGO (Java -> Rust, assincronos)
+// ---------------------------------------------------------------------------
+
+/// Evento de jogo generico. Assincrono: nao carrega request_id.
+table GameEvent {
+  /// Monotonico por sessao; permite ao Rust detectar perda de eventos.
+  sequence:ulong;
+  /// Tipo do evento (ex.: "block.break", "entity.spawn", "item.pickup").
+  event_type:string (required);
+  /// Detalhes do evento em JSON.
+  payload_json:string;
+}
+
+// ---------------------------------------------------------------------------
+// ERROS
+// ---------------------------------------------------------------------------
+
+enum ErrorCode : short {
+  None = 0,
+  ProtocolVersionMismatch = 1,
+  InvalidSessionToken = 2,
+  MalformedFrame = 3,
+  RequestTimeout = 4,
+  HostNotReady = 5,
+  UnknownCommand = 6,
+  InternalError = 7
+}
+
+table ProtocolError {
+  request_id:ulong;
+  code:ErrorCode;
+  message:string;
+  /// Recuperavel = o receptor pode continuar; senao fecha o socket.
+  recoverable:bool = false;
+}
+
+// ---------------------------------------------------------------------------
+// ENVELOPE
+// ---------------------------------------------------------------------------
+
+/// Uma mensagem por frame. Exatamente um destes campos deve ser preenchido.
+union MessageBody {
+  Hello,
+  HelloAck,
+  StateChanged,
+  Heartbeat,
+  WorldSnapshot,
+  InputCommand,
+  ChatMessage,
+  Command,
+  CommandResult,
+  GameEvent,
+  ProtocolError
+}
+
+table Envelope {
+  version:ProtocolVersion;
+  body:MessageBody (required);
+}
+
+root_type Envelope;
+file_identifier "HRZN";
+file_extension "hzn";

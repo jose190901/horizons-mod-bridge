@@ -1,0 +1,312 @@
+{
+  "kind": "jar",
+  "schema_version": "1.0.0",
+  "manifest_id": "0fdfbe6c-4261-43df-a8a8-fb22e926914b",
+  "generated_at": "2026-12-15T22:29:09Z",
+  "producer": {
+    "tool": "horizons-inspector",
+    "version": "1.0.0",
+    "profile": "full"
+  },
+  "source": {
+    "file_name": "fabric_mod.jar",
+    "sha256": "8a49ae39ff594d5ea36a963fbd16cfb18cee113f6ebf2289e6a0d96618159d59",
+    "size_bytes": 13271,
+    "entry_count": 27
+  },
+  "mod": {
+    "id": "exemplomod",
+    "loaders": [
+      {
+        "loader": "fabric",
+        "metadata_file": "fabric.mod.json",
+        "loader_version_range": ">=0.14.21",
+        "entrypoints": [
+          {
+            "kind": "main",
+            "class": "com.example.exemplomod.ExemploMod"
+          },
+          {
+            "kind": "client",
+            "class": "com.example.exemplomod.client.ExemploModClient"
+          },
+          {
+            "kind": "server",
+            "class": "com.example.exemplomod.server.ExemploModServer"
+          }
+        ]
+      }
+    ],
+    "nested_jars": [
+      {
+        "path": "META-INF/jars/exemplomod-sub.jar",
+        "sha256": "41114791f79f0364219e1465a487b82927c566cc851a136ab915b24f1fd67d72"
+      }
+    ],
+    "version": "1.4.2",
+    "name": "Exemplo Mod",
+    "description": "Mod de exemplo usado nos testes do inspetor.",
+    "authors": [
+      "Fulano de Tal",
+      "Ciclana"
+    ],
+    "license": "MIT",
+    "homepage": "https://exemplo.invalid",
+    "minecraft_version_range": "~1.20.1",
+    "environment": "*",
+    "dependencies": [
+      {
+        "mod_id": "fabricloader",
+        "kind": "required",
+        "version_range": ">=0.14.21"
+      },
+      {
+        "mod_id": "fabric-api",
+        "kind": "required",
+        "version_range": "*"
+      },
+      {
+        "mod_id": "minecraft",
+        "kind": "required",
+        "version_range": "~1.20.1"
+      },
+      {
+        "mod_id": "java",
+        "kind": "required",
+        "version_range": ">=17"
+      },
+      {
+        "mod_id": "modmenu",
+        "kind": "optional",
+        "version_range": "*"
+      },
+      {
+        "mod_id": "jei",
+        "kind": "optional",
+        "version_range": ">=15"
+      },
+      {
+        "mod_id": "optifine",
+        "kind": "incompatible",
+        "version_range": "*"
+      },
+      {
+        "mod_id": "compativel-ruim",
+        "kind": "incompatible",
+        "version_range": "<2.0"
+      }
+    ]
+  },
+  "target_decision": {
+    "route": "bridge",
+    "confidence": 0.85,
+    "reasons": [
+      "5 classe(s) de mixin alteram o bytecode do Minecraft (7 anotacao(oes) de injecao): so a biblioteca Mixin em JVM reproduz este comportamento",
+      "5 classe(s) alvo de mixin identificada(s), 3 de risco alto (inject/redirect/overwrite)",
+      "referencias a pipeline de rendering de cliente (com/mojang/blaze3d, net/minecraft/client/gui, client/render)",
+      "1 biblioteca(s) nativa(s) embutida(s): exigem o binario original ou recompilacao",
+      "uso de reflection/ASM detectado: superficie dinamica nao visivel estaticamente"
+    ],
+    "signals": {
+      "has_classes": true,
+      "class_count": 7,
+      "mixin_count": 5,
+      "redirects_rendering": true,
+      "uses_native_code": true,
+      "uses_reflection_or_asm": true,
+      "only_recipes_and_textures": false
+    }
+  },
+  "content": {
+    "assets": {
+      "textures": [
+        "assets/exemplomod/icon.png",
+        "assets/exemplomod/textures/block/rubi_ore.png",
+        "assets/exemplomod/textures/item/rubi.png",
+        "assets/exemplomod/textures/gui/icone.png"
+      ],
+      "models": [
+        "assets/exemplomod/models/block/rubi_ore.json"
+      ],
+      "sounds": [
+        "assets/exemplomod/sounds/mob/rubi.ogg"
+      ],
+      "lang": [
+        "assets/exemplomod/lang/en_us.json",
+        "assets/exemplomod/lang/pt_br.json"
+      ],
+      "blockstates": [
+        "assets/exemplomod/blockstates/rubi_ore.json"
+      ],
+      "other": [],
+      "counts": {
+        "textures": 4,
+        "models": 1,
+        "sounds": 1,
+        "lang": 2,
+        "blockstates": 1,
+        "other": 0
+      }
+    },
+    "data": {
+      "recipes": [
+        "data/exemplomod/recipes/rubi_block.json",
+        "data/exemplomod/recipes/rubi_from_block.json"
+      ],
+      "tags": [
+        "data/exemplomod/tags/blocks/needs_diamond_tool.json"
+      ],
+      "loot_tables": [
+        "data/exemplomod/loot_tables/blocks/rubi_ore.json"
+      ],
+      "advancements": [
+        "data/exemplomod/advancements/raiz.json"
+      ],
+      "other": [],
+      "counts": {
+        "recipes": 2,
+        "tags": 1,
+        "loot_tables": 1,
+        "advancements": 1,
+        "other": 0
+      }
+    },
+    "classes": {
+      "total": 7,
+      "packages": [
+        {
+          "package": "com.example.exemplomod",
+          "class_count": 1,
+          "class_names": [
+            "com.example.exemplomod.ExemploMod"
+          ]
+        },
+        {
+          "package": "com.example.exemplomod.client",
+          "class_count": 1,
+          "class_names": [
+            "com.example.exemplomod.client.ExemploModClient"
+          ]
+        },
+        {
+          "package": "com.example.exemplomod.mixin",
+          "class_count": 3,
+          "class_names": [
+            "com.example.exemplomod.mixin.CraftingRecipeMixin",
+            "com.example.exemplomod.mixin.DedicatedServerMixin",
+            "com.example.exemplomod.mixin.ServerPlayerMixin"
+          ]
+        },
+        {
+          "package": "com.example.exemplomod.mixin.client",
+          "class_count": 2,
+          "class_names": [
+            "com.example.exemplomod.mixin.client.GuiAccessor",
+            "com.example.exemplomod.mixin.client.TitleScreenMixin"
+          ]
+        }
+      ],
+      "entry_points": [
+        "com.example.exemplomod.ExemploMod",
+        "com.example.exemplomod.client.ExemploModClient",
+        "com.example.exemplomod.server.ExemploModServer"
+      ]
+    },
+    "mixins": {
+      "configs": [
+        {
+          "file": "exemplomod.mixins.json",
+          "package": "com.example.exemplomod.mixin",
+          "min_version": "0.8",
+          "compatibility_level": "JAVA_17",
+          "mixins": [
+            "ServerPlayerMixin",
+            "CraftingRecipeMixin"
+          ],
+          "client": [
+            "TitleScreenMixin"
+          ],
+          "server": [
+            "DedicatedServerMixin"
+          ]
+        },
+        {
+          "file": "exemplomod.client.mixins.json",
+          "package": "com.example.exemplomod.mixin.client",
+          "compatibility_level": "JAVA_17",
+          "client": [
+            "GuiAccessor"
+          ]
+        }
+      ],
+      "targets": [
+        {
+          "target_class": "net.minecraft.server.level.ServerPlayer",
+          "mixins": [
+            "com.example.exemplomod.mixin.ServerPlayerMixin"
+          ],
+          "injection_types": [
+            "inject"
+          ],
+          "risk": "high"
+        },
+        {
+          "target_class": "net.minecraft.world.item.crafting.RecipeManager",
+          "mixins": [
+            "com.example.exemplomod.mixin.CraftingRecipeMixin"
+          ],
+          "injection_types": [
+            "redirect",
+            "overwrite"
+          ],
+          "risk": "high"
+        },
+        {
+          "target_class": "net.minecraft.client.gui.screens.Screen",
+          "mixins": [
+            "com.example.exemplomod.mixin.client.TitleScreenMixin"
+          ],
+          "injection_types": [
+            "inject"
+          ],
+          "risk": "high"
+        },
+        {
+          "target_class": "net.minecraft.server.dedicated.DedicatedServer",
+          "mixins": [
+            "com.example.exemplomod.mixin.DedicatedServerMixin"
+          ],
+          "injection_types": [
+            "modify_variable"
+          ],
+          "risk": "medium"
+        },
+        {
+          "target_class": "net.minecraft.client.gui.components.Button",
+          "mixins": [
+            "com.example.exemplomod.mixin.client.GuiAccessor"
+          ],
+          "injection_types": [
+            "accessor",
+            "invoker"
+          ],
+          "risk": "low"
+        }
+      ],
+      "injection_count": 7
+    },
+    "native": {
+      "libraries": [
+        {
+          "path": "natives-windows-x86_64/exemplo.dll",
+          "platform": "windows-x64"
+        }
+      ]
+    },
+    "other": [
+      "fabric.mod.json",
+      "META-INF/MANIFEST.MF"
+    ]
+  },
+  "warnings": []
+}
