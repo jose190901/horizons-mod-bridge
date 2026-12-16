@@ -210,49 +210,23 @@ fn now_ms() -> u64 {
 
 /// Monta o `Command` do host Java.
 ///
-/// Formato: `java -jar <jar> --port 0 --token <...> [args extras]`.
-/// O host Java imprime `HORIZONS-BRIDGE-READY {"port":N,"token":"..."}` no
-/// stdout quando pronto (ver secao TRANSPORTE de `bridge_protocol.fbs`).
+/// Formato: `java -jar <jar> [args extras]`. O host Java faz o bind sozinho em
+/// `127.0.0.1` com porta efemera (`porta = 0`), gera o token de sessao e
+/// imprime `HORIZONS-BRIDGE-READY {"port":N,"token":"..."}` no stdout quando
+/// pronto (ver `bridge/host/HorizonsHost.java` e `bridge_transport.md`).
+/// O launcher nao passa `--port`/`--token`: o host nao aceita essas flags.
 pub fn build_java_host_command(
     java_binary: &str,
     host_jar: &Path,
     extra_args: &[String],
-    session_token: &str,
 ) -> Command {
     let mut cmd = Command::new(java_binary);
     cmd.arg("-jar").arg(host_jar);
-    cmd.arg("--port").arg("0");
-    cmd.arg("--token").arg(session_token);
     for arg in extra_args {
         cmd.arg(arg);
     }
     hide_console_window(&mut cmd);
     cmd
-}
-
-/// Gera um token de sessao de 32 caracteres hex SEM dependencias externas.
-///
-/// Nao e criptograficamente forte; o protocolo exige apenas um token efemero
-/// de sessao em loopback. Se virar requisito de seguranca, trocar por uma
-/// fonte aleatoria do SO (crate `getrandom`).
-pub fn generate_session_token() -> String {
-    let seed = now_ms() ^ ((std::process::id() as u64) << 32);
-    let mut x = seed | 1;
-    let mut out = String::with_capacity(32);
-    for _ in 0..32 {
-        // xorshift64
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let nibble = (x & 0xF) as u8;
-        let ch = if nibble < 10 {
-            (b'0' + nibble) as char
-        } else {
-            (b'a' + (nibble - 10)) as char
-        };
-        out.push(ch);
-    }
-    out
 }
 
 /// Resolve o binario do Minecraft em Rust.
@@ -387,8 +361,7 @@ pub fn start_java_host(
 ) -> Result<StartedProcess, ProcessError> {
     ensure_not_running(state, KEY_JAVA_HOST)?;
 
-    let token = generate_session_token();
-    let mut cmd = build_java_host_command(java_binary, host_jar, extra_args, &token);
+    let mut cmd = build_java_host_command(java_binary, host_jar, extra_args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -403,10 +376,9 @@ pub fn start_java_host(
     state.push_log(
         &log_stream,
         format!(
-            "[processo] host Java iniciado (pid {}), jar={}, token={}",
+            "[processo] host Java iniciado (pid {}), jar={}",
             pid,
-            host_jar.display(),
-            token
+            host_jar.display()
         ),
     );
 
@@ -682,11 +654,16 @@ fn spawn_reader<R: Read + Send + 'static>(
                     if target == ReaderTarget::BridgeAware
                         && trimmed.starts_with(BRIDGE_READY_PREFIX)
                     {
+                        // A linha original (com o token) fica apenas em
+                        // bridge_lines; os logs recebem a versao redigida.
+                        let masked = mask_bridge_ready_token(&trimmed);
                         match state.bridge_lines.lock() {
-                            Ok(mut guard) => guard.push(trimmed.clone()),
-                            Err(poisoned) => poisoned.into_inner().push(trimmed.clone()),
+                            Ok(mut guard) => guard.push(trimmed),
+                            Err(poisoned) => poisoned.into_inner().push(trimmed),
                         }
-                        push_log_line(&state.logs, &log_key_bridge(), trimmed.clone());
+                        push_log_line(&state.logs, &log_key_bridge(), masked.clone());
+                        push_log_line(&state.logs, &log_stream, masked);
+                        continue;
                     }
                     push_log_line(&state.logs, &log_stream, trimmed);
                 }
@@ -702,6 +679,30 @@ pub fn read_bridge_lines(state: &AppState) -> Vec<String> {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
+}
+
+/// Redige o token de uma linha `HORIZONS-BRIDGE-READY` para exibicao em log
+/// (`e16d3056...1a4b`). Outras linhas voltam inalteradas.
+pub fn mask_bridge_ready_token(line: &str) -> String {
+    let rest = match line.strip_prefix(BRIDGE_READY_PREFIX) {
+        Some(r) => r,
+        None => return line.to_string(),
+    };
+    let json_start = match rest.find('{') {
+        Some(i) => i,
+        None => return line.to_string(),
+    };
+    let payload = &rest[json_start..];
+    let value: serde_json::Value = match serde_json::from_str(payload) {
+        Ok(v) => v,
+        Err(_) => return line.to_string(),
+    };
+    let token = match value.get("token").and_then(|t| t.as_str()) {
+        Some(t) if t.len() > 8 => t,
+        _ => return line.to_string(),
+    };
+    let masked = format!("{}...{}", &token[..8], &token[token.len() - 4..]);
+    format!("{}{}", &line[..BRIDGE_READY_PREFIX.len() + json_start], payload.replacen(token, &masked, 1))
 }
 
 /// Extrai a porta do payload JSON de uma linha `HORIZONS-BRIDGE-READY`.
@@ -730,19 +731,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn token_shape() {
-        let t = generate_session_token();
-        assert_eq!(t.len(), 32);
-        assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
     fn java_command_shape() {
+        // O host Java faz bind na porta 0 e gera o token sozinho; o launcher
+        // nao deve passar --port/--token (o host rejeita argumentos desconhecidos).
         let cmd = build_java_host_command(
             "java",
             Path::new("bridge/host/horizons-host.jar"),
-            &["--verbose".to_string()],
-            "tok",
+            &["--loader".to_string(), "none".to_string()],
         );
         let program = cmd.get_program().to_string_lossy().to_string();
         assert_eq!(program, "java");
@@ -755,13 +750,24 @@ mod tests {
             vec![
                 "-jar".to_string(),
                 "bridge/host/horizons-host.jar".to_string(),
-                "--port".to_string(),
-                "0".to_string(),
-                "--token".to_string(),
-                "tok".to_string(),
-                "--verbose".to_string()
+                "--loader".to_string(),
+                "none".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn java_command_without_extra_args() {
+        let cmd = build_java_host_command(
+            "java",
+            Path::new("bridge/host/horizons-host.jar"),
+            &[],
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["-jar", "bridge/host/horizons-host.jar"]);
     }
 
     #[test]
@@ -774,6 +780,23 @@ mod tests {
             parse_bridge_ready_port("HORIZONS-BRIDGE-READY {\"port\":0}"),
             None
         );
+    }
+
+    #[test]
+    fn mask_ready_token_hides_secret_but_keeps_port() {
+        let line = "HORIZONS-BRIDGE-READY {\"port\":51379,\"token\":\"e16d30566be6cd86fe6d7e7fc899256c034e81404a2dcb150ccaadd506371a4b\"}";
+        let masked = mask_bridge_ready_token(line);
+        assert!(!masked.contains("e16d30566be6cd86fe6d7e7fc899256c034e81404a2dcb150ccaadd506371a4b"));
+        assert_eq!(
+            masked,
+            "HORIZONS-BRIDGE-READY {\"port\":51379,\"token\":\"e16d3056...1a4b\"}"
+        );
+        // Porta continua extraivel da linha original (guardada em bridge_lines).
+        assert_eq!(parse_bridge_ready_port(line), Some(51379));
+        // Linhas que nao sao READY (ou sem token valido) passam intactas.
+        assert_eq!(mask_bridge_ready_token("outra linha"), "outra linha");
+        let short = "HORIZONS-BRIDGE-READY {\"port\":1,\"token\":\"abc\"}";
+        assert_eq!(mask_bridge_ready_token(short), short);
     }
 
     #[test]
