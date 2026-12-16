@@ -123,6 +123,45 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> BridgeResult<()>
 /// `read_exact` do std ja faz o loop por nos; usamos um wrapper so para transformar
 /// `UnexpectedEof` num erro de protocolo mais claro (com contagem).
 fn read_exact_counted<R: Read>(reader: &mut R, buf: &mut [u8], contexto: &str) -> BridgeResult<()> {
+    // Em socket com `SO_RCVTIMEO`, um `read_exact` que ja consumiu bytes e depois da
+    // timeout devolve `TimedOut`/`WouldBlock`. O `read_exact` do std nao informa quantos
+    // bytes consumiu, e retentar do zero desalinharia o stream; por isso lemos em laco
+    // avancando `lido` — timeout com progresso parcial e retomado, e timeout ocioso
+    // (nenhum byte) e propagado como erro retentavel (`TimedOut`/`WouldBlock`).
+    let mut lido = 0usize;
+    while lido < buf.len() {
+        match reader.read(&mut buf[lido..]) {
+            Ok(0) => {
+                return Err(BridgeError::TruncatedFrame {
+                    needed: buf.len(),
+                    got: lido,
+                })
+            }
+            Ok(n) => lido += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                if lido == 0 {
+                    return Err(BridgeError::Io(e));
+                }
+                // Progresso parcial antes do timeout: retoma de onde parou.
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                // Reset no meio equivale a truncamento.
+                return Err(BridgeError::TruncatedFrame {
+                    needed: buf.len(),
+                    got: lido,
+                });
+            }
+            Err(e) => return Err(BridgeError::Io(e)),
+        }
+    }
+    let _ = contexto;
+    Ok(())
+}
+
+/// Versao antiga (mantida so como referencia): usa `read_exact` do std.
+#[allow(dead_code)]
+fn _read_exact_counted_legacy<R: Read>(reader: &mut R, buf: &mut [u8], contexto: &str) -> BridgeResult<()> {
     match reader.read_exact(buf) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(BridgeError::TruncatedFrame {
@@ -168,6 +207,33 @@ pub fn read_frame<R: Read>(reader: &mut R) -> BridgeResult<Vec<u8>> {
     let mut crc_buf = [0u8; 4];
     read_exact_counted(reader, &mut crc_buf, "crc32")?;
     let crc_recv = u32::from_le_bytes(crc_buf); // LE explicito
+
+    // A partir daqui o frame foi consumido por inteiro; qualquer erro e definitivo.
+    let crc_calc = crc32(&payload);
+    if crc_recv != crc_calc {
+        return Err(BridgeError::ChecksumMismatch {
+            received: crc_recv,
+            calculated: crc_calc,
+        });
+    }
+
+    Ok(payload)
+}
+
+/// Antiga implementacao de `read_frame` (mantida como referencia; nao usar).
+#[allow(dead_code)]
+fn _read_frame_legacy<R: Read>(reader: &mut R) -> BridgeResult<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    _read_exact_counted_legacy(reader, &mut len_buf, "prefixo de tamanho")?;
+    let payload_len = u32::from_le_bytes(len_buf);
+    if payload_len as usize > MAX_PAYLOAD {
+        return Err(BridgeError::OversizedPayload { declared: payload_len, max: MAX_PAYLOAD as u32 });
+    }
+    let mut payload = vec![0u8; payload_len as usize];
+    _read_exact_counted_legacy(reader, &mut payload, "payload")?;
+    let mut crc_buf = [0u8; 4];
+    _read_exact_counted_legacy(reader, &mut crc_buf, "crc32")?;
+    let crc_recv = u32::from_le_bytes(crc_buf);
 
     let crc_calc = crc32(&payload);
     if crc_recv != crc_calc {

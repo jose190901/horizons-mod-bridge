@@ -30,11 +30,32 @@ if (Presente 'cargo') {
     Step "Rust (rustup, toolchain MSVC)" {
         winget install --id Rustlang.Rustup -e --silent --accept-package-agreements --accept-source-agreements
     }
-    # rustup instalado por winget pode precisar de init do toolchain default
-    $cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
-    if (-not (Test-Path $cargo)) {
-        Write-Host "  executando rustup default stable-msvc ..."
-        & "$env:USERPROFILE\.cargo\bin\rustup.exe" default stable-msvc
+    # rustup instalado por winget pode precisar de init do toolchain default.
+    # A instalacao via winget pode deixar a toolchain default quebrada; nesse caso
+    # forcamos a reinstalacao do toolchain MSVC antes de seguir.
+    $cargoBin = "$env:USERPROFILE\.cargo\bin"
+    $rustup = Join-Path $cargoBin "rustup.exe"
+    if (-not (Test-Path (Join-Path $cargoBin "cargo.exe"))) {
+        if (Test-Path $rustup) {
+            Write-Host "  executando rustup default stable-msvc ..."
+            & $rustup default stable-msvc
+        }
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $cargoBin "cargo.exe"))) {
+        Write-Host "  cargo ausente apos instalar rustup; reexecute o script." -ForegroundColor Yellow
+    } else {
+        $rustcExe = Join-Path $cargoBin "rustc.exe"
+        if (Test-Path $rustcExe) {
+            & $rustcExe --version *> $null
+            if ($LASTEXITCODE -ne 0 -and (Test-Path $rustup)) {
+                Write-Host "  toolchain default quebrada; reinstalando stable-msvc ..."
+                & $rustup default stable-msvc
+                & $rustup toolchain install stable-x86_64-pc-windows-msvc --force
+            }
+        }
+    }
+    if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+        $env:Path = "$cargoBin;$env:Path"
     }
 }
 
@@ -57,6 +78,17 @@ if ($hasMsvc) {
 }
 
 # ---------------------------------------------------------------- JDK
+# O winget pode nao expor o javac no PATH da sessao atual; procure no diretorio padrao.
+$jdkDefault = 'C:\Program Files\Eclipse Adoptium'
+if (-not (Presente 'javac') -and (Test-Path $jdkDefault)) {
+    $jdkBin = Get-ChildItem $jdkDefault -Directory -Filter 'jdk-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName 'bin' } |
+        Where-Object { Test-Path (Join-Path $_ 'javac.exe') } |
+        Select-Object -First 1
+    if ($jdkBin -and ($env:Path -notlike "*$jdkBin*")) {
+        $env:Path = "$jdkBin;$env:Path"
+    }
+}
 if (Presente 'javac') {
     Write-Host "[skip] JDK ja instalado: $(javac -version 2>&1)"
 } else {

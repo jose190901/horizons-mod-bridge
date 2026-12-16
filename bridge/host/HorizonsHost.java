@@ -75,10 +75,21 @@ public final class HorizonsHost {
     /** Timeout do handshake: do accept ao Hello completo (ms). */
     private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
 
-    /** Timeout de leitura normal (ms): o pedido padrao do .fbs e 5000 ms. */
-    private static final int READ_TIMEOUT_MS = 5_000;
+    /**
+     * Timeout nominal de leitura do contrato (ms). O laco pos-handshake nao bloqueia
+     * por todo esse tempo: usa {@link #READ_POLL_MS} para acordar e (a) enviar Heartbeat
+     * do host no {@code HEARTBEAT_INTERVAL_MS} mesmo enquanto o cliente fala e (b) medir
+     * ociosidade do cliente em {@code HEARTBEAT_TIMEOUT_MS}.
+     */
+    public static final int READ_TIMEOUT_MS = 5_000;
 
-    /** Intervalo de heartbeat (ms). TODO: thread dedicada ainda nao implementada. */
+    /**
+     * Periodo de polling de leitura no laco pos-handshake (ms). Como o intervalo de
+     * heartbeat e 1000 ms, pollamos mais fino que o timeout do contrato.
+     */
+    private static final int READ_POLL_MS = 250;
+
+    /** Intervalo de heartbeat (ms). O laco de leitura envia Heartbeat neste ritmo. */
     public static final int HEARTBEAT_INTERVAL_MS = 1_000;
 
     /** Timeout de heartbeat (ms). */
@@ -215,10 +226,11 @@ public final class HorizonsHost {
 
             // Nota: aceitamos o PRIMEIRO cliente e validamos o token no Hello. Se ele falhar,
             // encerramos (nao voltamos ao accept). Ver threat model em bridge_transport.md secao 3.
+            int codigo;
             try (Socket s = cliente) {
-                atenderCliente(s);
+                codigo = atenderCliente(s);
             }
-            return 0;
+            return codigo;
 
         } catch (IOException e) {
             log.println("[host] erro de I/O no servidor: " + e.getMessage());
@@ -273,7 +285,7 @@ public final class HorizonsHost {
      * @param socket conexao aceita
      * @throws IOException em erro fatal de socket (o chamador loga)
      */
-    private void atenderCliente(Socket socket) throws IOException {
+    private int atenderCliente(Socket socket) throws IOException {
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
 
@@ -286,11 +298,11 @@ public final class HorizonsHost {
             payloadHello = FrameCodec.readFrameOrNull(entrada);
         } catch (IOException e) {
             log.println("[host] frame invalido antes do Hello: " + e.getMessage());
-            return; // fecha pelo try-with-resources do chamador (o socket e o recurso)
+            return 6; // fecha pelo try-with-resources do chamador (o socket e o recurso)
         }
         if (payloadHello == null) {
             log.println("[host] cliente fechou antes de enviar Hello");
-            return;
+            return 6;
         }
 
         ProtocolStubs.Hello hello;
@@ -299,7 +311,7 @@ public final class HorizonsHost {
         } catch (IOException e) {
             log.println("[host] Hello malformado: " + e.getMessage());
             enviarAckRecusado(saida, "malformed");
-            return;
+            return 4;
         }
         log.println("[host] Hello recebido: " + hello);
 
@@ -309,20 +321,20 @@ public final class HorizonsHost {
             log.printf("[host] versao incompativel: %s (local %d.%d)%n",
                     hello.version, ProtocolStubs.PROTOCOL_MAJOR, ProtocolStubs.PROTOCOL_MINOR);
             enviarAckRecusado(saida, "major");
-            return;
+            return 4;
         }
         // 2b) token de sessao (comparacao de tempo constante)
         if (!ProtocolStubs.tokenEquals(this.token, hello.sessionToken)) {
             // NAO logar o token recebido.
             log.println("[host] token de sessao invalido; recusando e fechando");
             enviarAckRecusado(saida, "token");
-            return;
+            return 4;
         }
         // 2c) papel
         if (hello.role == null || hello.role.isEmpty()) {
             log.println("[host] Hello sem role obrigatorio");
             enviarAckRecusado(saida, "role");
-            return;
+            return 4;
         }
 
         // ---------------- Passo 3: HelloAck ----------------
@@ -336,8 +348,9 @@ public final class HorizonsHost {
         log.println("[host] HelloAck ok enviado; entrando no laco de mensagens");
 
         // ---------------- Passo 4: laco ----------------
-        socket.setSoTimeout(READ_TIMEOUT_MS);
+        socket.setSoTimeout(READ_POLL_MS);
         runReadLoop(entrada, saida);
+        return 0;
     }
 
     /**
@@ -371,16 +384,43 @@ public final class HorizonsHost {
      */
     private void runReadLoop(InputStream entrada, OutputStream saida) throws IOException {
         long recebidas = 0;
+        long inicioRecebimento = System.currentTimeMillis();
+        long ultimoFrameEm = System.currentTimeMillis();
+        long ultimoHeartbeat = 0;
         while (true) {
+            // Heartbeat do host: enviamos o Envelope provisorio a cada
+            // HEARTBEAT_INTERVAL_MS, independentemente de o cliente estar ou nao enviando
+            // frames (o receptor Rust decodifica e registra liveness/HeartbeatAck).
+            // O peer que nao decodificar o texto apenas ignora o frame e valida o CRC.
+            long agoraAntes = System.currentTimeMillis();
+            if (agoraAntes - ultimoHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+                try {
+                    ProtocolStubs.Heartbeat hb = new ProtocolStubs.Heartbeat();
+                    hb.uptimeMs = agoraAntes - inicioRecebimento;
+                    hb.tickCount = recebidas;
+                    hb.pendingRequests = 0;
+                    FrameCodec.writeFrame(saida, ProtocolStubs.encodeHeartbeatProvisional(hb));
+                    saida.flush();
+                    ultimoHeartbeat = agoraAntes;
+                } catch (IOException falha) {
+                    log.println("[host] falha ao enviar Heartbeat: " + falha.getMessage());
+                    return;
+                }
+            }
+
             byte[] payload;
             try {
                 payload = FrameCodec.readFrameOrNull(entrada);
             } catch (SocketTimeoutException e) {
-                // TODO(heartbeat): no protocolo real, silencio > HEARTBEAT_TIMEOUT_MS significa
-                // peer morto -> StateChanged(Stopping) e sair. No esqueleto, apenas avisamos e
-                // continuamos esperando (nao ha heartbeat implementado para comparar).
-                log.printf("[host] timeout de %d ms aguardando frame (sem heartbeat ainda)%n",
-                        READ_TIMEOUT_MS);
+                // Silencio do cliente: o contrato (bridge_transport.md secao 6) trata
+                // HEARTBEAT_TIMEOUT_MS sem nenhum frame como peer morto.
+                long agora = System.currentTimeMillis();
+                long ociosoMs = agora - ultimoFrameEm;
+                if (ociosoMs >= HEARTBEAT_TIMEOUT_MS) {
+                    log.printf("[host] cliente inativo por %d ms (limite %d ms); encerrando%n",
+                            ociosoMs, HEARTBEAT_TIMEOUT_MS);
+                    return;
+                }
                 continue;
             } catch (IOException e) {
                 // Frame malformado -> fatal: o fluxo esta desalinchado.
@@ -392,12 +432,29 @@ public final class HorizonsHost {
                 return;
             }
             recebidas++;
+            ultimoFrameEm = System.currentTimeMillis();
             // TODO(flatc): decodificar Envelope FlatBuffers e despachar:
             //   StateChanged / Heartbeat / WorldSnapshot / GameEvent -> evento para o launcher
             //   InputCommand / ChatMessage / Command -> fila do thread do jogo
-            // Hoje o payload e opaco para o host (so o CRC foi validado).
-            log.printf("[host] frame #%d: %d bytes (CRC ok; TODO: decodificar FlatBuffers)%n",
-                    recebidas, payload.length);
+            // Hoje o payload e opaco para o host (so o CRC foi validado), exceto por um
+            // Heartbeat provisorio que o receptor Rust possa enviar (nao e obrigatorio).
+            String resumo = describeProvisional(payload);
+            log.printf("[host] frame #%d: %d bytes (CRC ok; %s)%n",
+                    recebidas, payload.length, resumo);
+        }
+    }
+
+    /**
+     * Resumo de um payload pos-handshake: tenta o Envelope provisorio de texto
+     * ({@code E|Heartbeat|...}, etc.); se nao casar, informa que o payload e opaco
+     * (FlatBuffers ainda nao decodificado).
+     */
+    private static String describeProvisional(byte[] payload) {
+        try {
+            ProtocolStubs.Envelope env = ProtocolStubs.decodeEnvelopeProvisional(payload);
+            return env.bodyType().name() + " (provisorio)";
+        } catch (IOException | RuntimeException e) {
+            return "TODO: decodificar FlatBuffers";
         }
     }
 

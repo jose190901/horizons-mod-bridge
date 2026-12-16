@@ -2,19 +2,21 @@
 
 Contratos e ferramentas para inspecionar, rotear e portar mods de Minecraft Java.
 
-> **Estado: trabalho em andamento.** Este repositório contém **apenas os contratos
-> e as ferramentas de apoio** — não é um launcher funcional nem um Minecraft em Rust.
-> Nada de Rust/Java foi compilado: o ambiente de desenvolvimento original não tinha
-> `cargo`, `javac`, `flatc` nem acesso à rede. Trate todo código aqui como não validado
-> por compilador.
+> **Estado: trabalho em andamento.** Este repositório contém os contratos e as ferramentas
+> de apoio, mais o esqueleto da ponte Java ⇄ Rust e do launcher (Tauri) — não é um launcher
+> funcional nem um Minecraft em Rust. O toolchain instalado por `tools/setup-toolchain.ps1`
+> (Rust 1.100.1, Temurin JDK 21, Node 24, flatc) compila e testa o que existe: receptor
+> Rust (29 testes), host Java (`javac` sem erros + teste de fumaça ao vivo com Heartbeat
+> bidirecional), launcher Rust (30 testes) e TypeScript (`tsc --noEmit` + `vite build`).
+> `flatc` ainda não gerou código; os stubs são manuais e o formato de mensagens é provisório.
 
 ## O que existe hoje
 
 | Item | Descrição | Verificado? |
 |---|---|---|
 | [`docs/contracts/mod_manifest.schema.json`](docs/contracts/mod_manifest.schema.json) | Contrato do `mod_manifest.json` que descreve um mod analisado. | ✅ validador com 27 casos |
-| [`docs/contracts/bridge_protocol.fbs`](docs/contracts/bridge_protocol.fbs) | Contrato de mensagens IPC Java ⇄ Rust (FlatBuffers). | ⚠️ checado estaticamente, **não** compilado |
-| [`docs/contracts/bridge_transport.md`](docs/contracts/bridge_transport.md) | Framing/transporte do protocolo acima. | ⚠️ CRC-32 conferido contra `zlib` |
+| [`docs/contracts/bridge_protocol.fbs`](docs/contracts/bridge_protocol.fbs) | Contrato de mensagens IPC Java ⇄ Rust (FlatBuffers). | ⚠️ checado estaticamente, **não** compilado com `flatc` (stubs manuais provisórios) |
+| [`docs/contracts/bridge_transport.md`](docs/contracts/bridge_transport.md) | Framing/transporte do protocolo acima. | ✅ CRC-32 conferido contra `zlib` + teste de fumaça ao vivo |
 | [`tools/validate_manifest.py`](tools/validate_manifest.py) | Validador JSON Schema (stdlib pura, sem `jsonschema`). | ✅ 27/27 |
 | [`tools/verify_fbs.py`](tools/verify_fbs.py) | Checador estático do `.fbs` (substitui parcialmente `flatc`). | ✅ |
 | [`tools/inspector/`](tools/inspector/) | Inspetor estático de `.jar` (Fabric/Forge/NeoForge) que gera o manifest. | ✅ testes com jars sintéticos |

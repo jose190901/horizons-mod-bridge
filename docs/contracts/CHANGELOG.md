@@ -38,5 +38,10 @@ Regra: mudança **incompatível** ⇒ major; **aditiva** ⇒ minor; **correção
 - Eventos assíncronos: `GameEvent` com `sequence` monotônica (deteção de perda).
 - Erros: `ProtocolError` com `ErrorCode`.
 
-### Pendente
-- `flatc` não instalado ⇒ **nenhuma geração de código executada**. Sem verificação de compilação do `.fbs`.
+### Verificação (atualizada)
+- `flatc` está instalado, mas **nenhuma geração de código executada** ainda: os stubs
+  (`bridge/host/ProtocolStubs.java`, `bridge/receiver/src/proto.rs`) são manuais e usam
+  formato provisório de texto (handshake `H|`/`A|` e pós-handshake `E|<Tipo>|...`).
+- Transporte compilado e testado ao vivo (`bridge/tools/smoke_java_rust.py`): handshake +
+  `Heartbeat` bidirecional entre host Java (JDK 21) e receptor Rust.
+- O contrato `.fbs` em si não mudou.

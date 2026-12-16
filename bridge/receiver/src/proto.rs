@@ -336,6 +336,620 @@ pub struct Envelope {
 ///
 /// TODO(flatc): REMOVER esta funcao. Substituir por `flatbuffers::root::<Envelope>()`
 /// sobre `read_frame()` e `flatbuffers::FlatBufferBuilder` em `write_frame()`.
+// ---------------------------------------------------------------------------
+// Formato PROVISORIO de texto para mensagens pos-handshake (ENVELOPE)
+// ---------------------------------------------------------------------------
+//
+// NAO E FLATBUFFERS e NAO E ESTAVEL. Ainda NAO ha codificacao binaria; este formato
+// existe apenas para o laco de mensagens do receptor ter o que transportar/logar.
+// O host Java (`HorizonsHost.runReadLoop`) hoje trata o payload como opaco; quando o
+// host passar a emitir estas mensagens, os dois lados DEVEM usar exatamente estas regras.
+//
+// Linha unica, campos separados por `|`:
+//     E|<TYPE>|<v1>|<campo>|<campo>|...
+//     TYPE = nome do `MessageBody` no `.fbs` (StateChanged, Heartbeat, WorldSnapshot,
+//            GameEvent, ChatMessage, InputCommand, Command, CommandResult,
+//            ProtocolError, Hello, HelloAck)
+//     v1   = "<major>.<minor>" da `ProtocolVersion`
+//
+// Regras por tipo de campo:
+//   - inteiros (u64/u32/i16/i8): decimal;
+//   - bool: `1`/`0`;
+//   - float: sempre 8 digitos hexadecimais maiusculos com a representacao IEEE-754
+//     (`u32::to_bits` em hex) — evita perda de precisao e ambiguidade de `NaN`/`inf`;
+//   - string: sempre entre aspas duplas, com `\` e `"` escapados por `\` e `%XX`
+//     para bytes de controle (ex.: `"r\"x"`, `""` para `None`/ausente);
+//   - tabela aninhada opcional (ex.: PlayerInfo/Transform): string entre aspas com o
+//     prefixo `P|` (PlayerInfo) ou `T|` (Transform) seguido da mesma codificacao de
+//     campos; `""` quando ausente.
+//
+// `Envelope` com `body` obrigatorio: uma linha `E|...` sempre tem um body. `None` em
+// campos opcionais de string vira `""` (indistinguivel de `Some("")` neste formato
+// provisorio; aceitavel ate o `flatc`).
+
+/// Codifica um `Envelope` (qualquer `MessageBody`) numa linha de texto provisoria.
+pub fn encode_envelope_provisional(env: &Envelope) -> Vec<u8> {
+    let v = env.version.unwrap_or_default();
+    let mut partes: Vec<String> = Vec::with_capacity(16);
+    partes.push("E".to_string());
+    partes.push(body_type_name(&env.body).to_string());
+    partes.push(format!("{}.{}", v.major, v.minor));
+    encode_body_fields(&env.body, &mut partes);
+    partes.join("|").into_bytes()
+}
+
+/// Decodifica a linha provisoria produzida por `encode_envelope_provisional`.
+/// Retorna `MalformedMessage` se o texto/versao/tipo/campos nao casarem.
+pub fn decode_envelope_provisional(payload: &[u8]) -> crate::error::BridgeResult<Envelope> {
+    use crate::error::BridgeError;
+
+    let texto = std::str::from_utf8(payload)
+        .map_err(|e| BridgeError::MalformedMessage(format!("Envelope nao e UTF-8: {}", e)))?;
+    let campos = parse_pipe_fields(texto)
+        .map_err(|e| BridgeError::MalformedMessage(format!("Envelope provisorio: {}", e)))?;
+    if campos.len() < 3 {
+        return Err(BridgeError::MalformedMessage(format!(
+            "Envelope provisorio com {} campos, esperava ao menos 3",
+            campos.len()
+        )));
+    }
+    if campos[0].trim() != "E" {
+        return Err(BridgeError::MalformedMessage(format!(
+            "Envelope provisorio: tag inesperada {:?} (esperava \"E\")",
+            campos[0]
+        )));
+    }
+    let versao = parse_version(&campos[2])
+        .map_err(|e| BridgeError::MalformedMessage(format!("Envelope.version: {}", e)))?;
+    let body = decode_body_fields(&campos[1], &campos[3..])
+        .map_err(|e| BridgeError::MalformedMessage(format!("Envelope.body: {}", e)))?;
+    Ok(Envelope { version: Some(versao), body })
+}
+
+fn body_type_name(body: &MessageBody) -> &'static str {
+    body.type_name()
+}
+
+fn encode_body_fields(body: &MessageBody, out: &mut Vec<String>) {
+    match body {
+        MessageBody::Hello(h) => encode_hello_fields(h, out),
+        MessageBody::HelloAck(a) => encode_hello_ack_fields(a, out),
+        MessageBody::StateChanged(s) => {
+            out.push(host_state_name(s.state).to_string());
+            out.push(f32_hex(s.progress));
+            out.push(quoted_opt(s.detail.as_deref()));
+        }
+        MessageBody::Heartbeat(h) => {
+            out.push(h.uptime_ms.to_string());
+            out.push(h.tick_count.to_string());
+            out.push(h.pending_requests.to_string());
+        }
+        MessageBody::WorldSnapshot(w) => {
+            out.push(w.sequence.to_string());
+            out.push(w.game_time.to_string());
+            out.push(match &w.player {
+                Some(p) => quoted_opt(Some(&encode_player_info(p))),
+                None => "\"\"".to_string(),
+            });
+            out.push(match &w.transform {
+                Some(t) => quoted_opt(Some(&encode_transform(t))),
+                None => "\"\"".to_string(),
+            });
+            out.push(w.loaded_chunk_count.to_string());
+            out.push(w.entity_count.to_string());
+            out.push(f32_hex(w.tps));
+        }
+        MessageBody::InputCommand(i) => {
+            out.push(i.request_id.to_string());
+            out.push(quoted_opt(i.player_uuid.as_deref()));
+            out.push(quoted(&i.action));
+            out.push(bool_txt(i.pressed));
+            out.push(f32_hex(i.magnitude));
+        }
+        MessageBody::ChatMessage(c) => {
+            out.push(c.request_id.to_string());
+            out.push(quoted_opt(c.player_uuid.as_deref()));
+            out.push(quoted(&c.text));
+        }
+        MessageBody::Command(c) => {
+            out.push(c.request_id.to_string());
+            out.push(quoted(&c.name));
+            out.push(quoted_opt(c.args_json.as_deref()));
+        }
+        MessageBody::CommandResult(r) => {
+            out.push(r.request_id.to_string());
+            out.push(bool_txt(r.success));
+            out.push(quoted_opt(r.result_json.as_deref()));
+            out.push(quoted_opt(r.error_code.as_deref()));
+            out.push(quoted_opt(r.error_message.as_deref()));
+        }
+        MessageBody::GameEvent(e) => {
+            out.push(e.sequence.to_string());
+            out.push(quoted(&e.event_type));
+            out.push(quoted_opt(e.payload_json.as_deref()));
+        }
+        MessageBody::ProtocolError(e) => {
+            out.push(e.request_id.to_string());
+            out.push(error_code_name(e.code).to_string());
+            out.push(quoted_opt(e.message.as_deref()));
+            out.push(bool_txt(e.recoverable));
+        }
+    }
+}
+
+fn decode_body_fields(tipo: &str, campos: &[String]) -> crate::error::BridgeResult<MessageBody> {
+    use crate::error::BridgeError;
+
+    let esperado = |nome: &str, n: usize| -> BridgeError {
+        BridgeError::MalformedMessage(format!(
+            "{} provisorio com {} campos, esperava {}",
+            nome,
+            campos.len(),
+            n
+        ))
+    };
+
+    match tipo {
+        "Hello" => {
+            if campos.len() != 5 {
+                return Err(esperado("Hello", 5));
+            }
+            let version = parse_version(&campos[0]).map_err(BridgeError::MalformedMessage)?;
+            Ok(MessageBody::Hello(Hello {
+                version: Some(version),
+                role: unquote(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                session_token: unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?,
+                minecraft_version: Some(unquote(&campos[3]).map_err(BridgeError::MalformedMessage)?),
+                loader: Some(unquote(&campos[4]).map_err(BridgeError::MalformedMessage)?),
+            }))
+        }
+        "HelloAck" => {
+            if campos.len() != 3 {
+                return Err(esperado("HelloAck", 3));
+            }
+            let ok = parse_bool(&campos[0]).map_err(BridgeError::MalformedMessage)?;
+            let version = parse_version(&campos[1]).map_err(BridgeError::MalformedMessage)?;
+            let reject_reason = unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?;
+            Ok(MessageBody::HelloAck(HelloAck {
+                ok,
+                version: Some(version),
+                reject_reason: Some(reject_reason),
+            }))
+        }
+        "StateChanged" => {
+            if campos.len() != 3 {
+                return Err(esperado("StateChanged", 3));
+            }
+            Ok(MessageBody::StateChanged(StateChanged {
+                state: parse_host_state(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                progress: parse_f32_hex(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                detail: opt_string(unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?),
+            }))
+        }
+        "Heartbeat" => {
+            if campos.len() != 3 {
+                return Err(esperado("Heartbeat", 3));
+            }
+            Ok(MessageBody::Heartbeat(Heartbeat {
+                uptime_ms: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                tick_count: parse_u64(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                pending_requests: parse_u32(&campos[2]).map_err(BridgeError::MalformedMessage)?,
+            }))
+        }
+        "WorldSnapshot" => {
+            if campos.len() != 7 {
+                return Err(esperado("WorldSnapshot", 7));
+            }
+            let player_txt = unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?;
+            let transform_txt = unquote(&campos[3]).map_err(BridgeError::MalformedMessage)?;
+            let player = if player_txt.is_empty() {
+                None
+            } else {
+                Some(Box::new(decode_player_info(&player_txt)?))
+            };
+            let transform = if transform_txt.is_empty() {
+                None
+            } else {
+                Some(Box::new(decode_transform(&transform_txt)?))
+            };
+            Ok(MessageBody::WorldSnapshot(WorldSnapshot {
+                sequence: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                game_time: parse_u64(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                player,
+                transform,
+                loaded_chunk_count: parse_u32(&campos[4]).map_err(BridgeError::MalformedMessage)?,
+                entity_count: parse_u32(&campos[5]).map_err(BridgeError::MalformedMessage)?,
+                tps: parse_f32_hex(&campos[6]).map_err(BridgeError::MalformedMessage)?,
+            }))
+        }
+        "InputCommand" => {
+            if campos.len() != 5 {
+                return Err(esperado("InputCommand", 5));
+            }
+            Ok(MessageBody::InputCommand(InputCommand {
+                request_id: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                player_uuid: opt_string(unquote(&campos[1]).map_err(BridgeError::MalformedMessage)?),
+                action: unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?,
+                pressed: parse_bool(&campos[3]).map_err(BridgeError::MalformedMessage)?,
+                magnitude: parse_f32_hex(&campos[4]).map_err(BridgeError::MalformedMessage)?,
+            }))
+        }
+        "ChatMessage" => {
+            if campos.len() != 3 {
+                return Err(esperado("ChatMessage", 3));
+            }
+            Ok(MessageBody::ChatMessage(ChatMessage {
+                request_id: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                player_uuid: opt_string(unquote(&campos[1]).map_err(BridgeError::MalformedMessage)?),
+                text: unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?,
+            }))
+        }
+        "Command" => {
+            if campos.len() != 3 {
+                return Err(esperado("Command", 3));
+            }
+            Ok(MessageBody::Command(Command {
+                request_id: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                name: unquote(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                args_json: opt_string(unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?),
+            }))
+        }
+        "CommandResult" => {
+            if campos.len() != 5 {
+                return Err(esperado("CommandResult", 5));
+            }
+            Ok(MessageBody::CommandResult(CommandResult {
+                request_id: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                success: parse_bool(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                result_json: opt_string(unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?),
+                error_code: opt_string(unquote(&campos[3]).map_err(BridgeError::MalformedMessage)?),
+                error_message: opt_string(unquote(&campos[4]).map_err(BridgeError::MalformedMessage)?),
+            }))
+        }
+        "GameEvent" => {
+            if campos.len() != 3 {
+                return Err(esperado("GameEvent", 3));
+            }
+            Ok(MessageBody::GameEvent(GameEvent {
+                sequence: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                event_type: unquote(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                payload_json: opt_string(unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?),
+            }))
+        }
+        "ProtocolError" => {
+            if campos.len() != 4 {
+                return Err(esperado("ProtocolError", 4));
+            }
+            Ok(MessageBody::ProtocolError(ProtocolError {
+                request_id: parse_u64(&campos[0]).map_err(BridgeError::MalformedMessage)?,
+                code: parse_error_code(&campos[1]).map_err(BridgeError::MalformedMessage)?,
+                message: opt_string(unquote(&campos[2]).map_err(BridgeError::MalformedMessage)?),
+                recoverable: parse_bool(&campos[3]).map_err(BridgeError::MalformedMessage)?,
+            }))
+        }
+        outro => Err(BridgeError::MalformedMessage(format!(
+            "message body provisorio desconhecido: {:?}",
+            outro
+        ))),
+    }
+}
+
+fn encode_hello_fields(h: &Hello, out: &mut Vec<String>) {
+    let v = h.version.unwrap_or_default();
+    out.push(format!("{}.{}", v.major, v.minor));
+    out.push(quoted(&h.role));
+    out.push(quoted(&h.session_token));
+    out.push(quoted(h.minecraft_version.as_deref().unwrap_or("")));
+    out.push(quoted(h.loader.as_deref().unwrap_or("")));
+}
+
+fn encode_hello_ack_fields(a: &HelloAck, out: &mut Vec<String>) {
+    let v = a.version.unwrap_or_default();
+    out.push(bool_txt(a.ok));
+    out.push(format!("{}.{}", v.major, v.minor));
+    out.push(quoted(a.reject_reason.as_deref().unwrap_or("")));
+}
+
+/// `PlayerInfo` achatado no formato `P|name|uuid|health|held_item|connection`.
+fn encode_player_info(p: &PlayerInfo) -> String {
+    format!(
+        "P|{}|{}|{}|{}|{}",
+        quoted(&p.name),
+        quoted_opt(p.uuid.as_deref()),
+        f32_hex(p.health),
+        quoted_opt(p.held_item.as_deref()),
+        connection_status_name(p.connection)
+    )
+}
+
+/// `Transform` achatado no formato `T|x,y,z|yaw|pitch|dimension` (posicao vazia = ausente).
+fn encode_transform(t: &Transform) -> String {
+    let pos = match t.position {
+        Some(v) => format!("{},{},{}", f32_hex(v.x), f32_hex(v.y), f32_hex(v.z)),
+        None => String::new(),
+    };
+    format!(
+        "T|{}|{}|{}|{}",
+        quoted(&pos),
+        f32_hex(t.yaw),
+        f32_hex(t.pitch),
+        quoted_opt(t.dimension.as_deref())
+    )
+}
+
+fn decode_player_info(txt: &str) -> crate::error::BridgeResult<PlayerInfo> {
+    use crate::error::BridgeError;
+
+    let c = parse_pipe_fields(txt).map_err(BridgeError::MalformedMessage)?;
+    if c.len() != 6 || c[0] != "P" {
+        return Err(BridgeError::MalformedMessage(format!(
+            "PlayerInfo provisorio invalido: {:?}",
+            txt
+        )));
+    }
+    Ok(PlayerInfo {
+        name: unquote(&c[1]).map_err(BridgeError::MalformedMessage)?,
+        uuid: opt_string(unquote(&c[2]).map_err(BridgeError::MalformedMessage)?),
+        health: parse_f32_hex(&c[3]).map_err(BridgeError::MalformedMessage)?,
+        held_item: opt_string(unquote(&c[4]).map_err(BridgeError::MalformedMessage)?),
+        connection: parse_connection_status(&c[5]).map_err(BridgeError::MalformedMessage)?,
+    })
+}
+
+fn decode_transform(txt: &str) -> crate::error::BridgeResult<Transform> {
+    use crate::error::BridgeError;
+
+    let c = parse_pipe_fields(txt).map_err(BridgeError::MalformedMessage)?;
+    if c.len() != 5 || c[0] != "T" {
+        return Err(BridgeError::MalformedMessage(format!(
+            "Transform provisorio invalido: {:?}",
+            txt
+        )));
+    }
+    let pos_txt = unquote(&c[1]).map_err(BridgeError::MalformedMessage)?;
+    let position = if pos_txt.is_empty() {
+        None
+    } else {
+        let mut it = pos_txt.split(',');
+        let x = it.next().ok_or_else(|| BridgeError::MalformedMessage("position.x ausente".into()))?;
+        let y = it.next().ok_or_else(|| BridgeError::MalformedMessage("position.y ausente".into()))?;
+        let z = it.next().ok_or_else(|| BridgeError::MalformedMessage("position.z ausente".into()))?;
+        if it.next().is_some() {
+            return Err(BridgeError::MalformedMessage("position com campos extras".into()));
+        }
+        Some(Vec3 {
+            x: parse_f32_hex(x).map_err(BridgeError::MalformedMessage)?,
+            y: parse_f32_hex(y).map_err(BridgeError::MalformedMessage)?,
+            z: parse_f32_hex(z).map_err(BridgeError::MalformedMessage)?,
+        })
+    };
+    Ok(Transform {
+        position,
+        yaw: parse_f32_hex(&c[2]).map_err(BridgeError::MalformedMessage)?,
+        pitch: parse_f32_hex(&c[3]).map_err(BridgeError::MalformedMessage)?,
+        dimension: opt_string(unquote(&c[4]).map_err(BridgeError::MalformedMessage)?),
+    })
+}
+
+// --- utilitarios de texto -------------------------------------------------
+
+fn quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for b in s.bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7E => out.push(b as char),
+            outro => out.push_str(&format!("%{:02X}", outro)),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn quoted_opt(s: Option<&str>) -> String {
+    quoted(s.unwrap_or(""))
+}
+
+fn unquote(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if t.len() < 2 || !t.starts_with('"') || !t.ends_with('"') {
+        return Err(format!("string provisoria nao esta entre aspas: {:?}", t));
+    }
+    let inner = &t.as_bytes()[1..t.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        match inner[i] {
+            b'\\' => {
+                if i + 1 >= inner.len() {
+                    return Err("escape truncado".into());
+                }
+                match inner[i + 1] {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    outro => return Err(format!("escape desconhecido: \\{}", outro as char)),
+                }
+                i += 2;
+            }
+            b'%' if i + 2 < inner.len() => {
+                let hi = (inner[i + 1] as char).to_digit(16);
+                let lo = (inner[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push(((h << 4) | l) as u8);
+                        i += 3;
+                    }
+                    _ => return Err("escape %XX invalido".into()),
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("string provisoria nao e UTF-8: {}", e))
+}
+
+fn opt_string(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Quebra a linha nos `|` de nivel superior, respeitando `"..."` (com `\"`/`\\`).
+fn parse_pipe_fields(texto: &str) -> Result<Vec<String>, String> {
+    let mut campos = Vec::new();
+    let mut atual = String::new();
+    let mut em_aspas = false;
+    let mut i = 0usize;
+    let bytes = texto.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if em_aspas && b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return Err("escape truncado dentro de aspas".into());
+            }
+            atual.push(b as char);
+            atual.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            em_aspas = !em_aspas;
+            atual.push('"');
+        } else if b == b'|' && !em_aspas {
+            campos.push(atual);
+            atual = String::new();
+        } else {
+            atual.push(b as char);
+        }
+        i += 1;
+    }
+    if em_aspas {
+        return Err("aspas nao fechadas".into());
+    }
+    campos.push(atual);
+    Ok(campos)
+}
+
+fn bool_txt(b: bool) -> String {
+    if b { "1".to_string() } else { "0".to_string() }
+}
+
+fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.trim() {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        outro => Err(format!("bool provisorio invalido: {:?}", outro)),
+    }
+}
+
+fn f32_hex(v: f32) -> String {
+    format!("{:08X}", v.to_bits())
+}
+
+fn parse_f32_hex(s: &str) -> Result<f32, String> {
+    u32::from_str_radix(s.trim(), 16)
+        .map(f32::from_bits)
+        .map_err(|_| format!("float f32 provisorio invalido: {:?}", s))
+}
+
+fn parse_u64(s: &str) -> Result<u64, String> {
+    s.trim().parse::<u64>().map_err(|_| format!("u64 provisorio invalido: {:?}", s))
+}
+
+fn parse_u32(s: &str) -> Result<u32, String> {
+    s.trim().parse::<u32>().map_err(|_| format!("u32 provisorio invalido: {:?}", s))
+}
+
+fn parse_version(s: &str) -> Result<ProtocolVersion, String> {
+    let mut it = s.trim().split('.');
+    let major = it
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .ok_or_else(|| format!("version.major invalido: {:?}", s))?;
+    let minor = it
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .ok_or_else(|| format!("version.minor invalido: {:?}", s))?;
+    if it.next().is_some() {
+        return Err(format!("version com campos extras: {:?}", s));
+    }
+    Ok(ProtocolVersion { major, minor })
+}
+
+fn host_state_name(s: HostState) -> &'static str {
+    match s {
+        HostState::Starting => "Starting",
+        HostState::LoadingWorld => "LoadingWorld",
+        HostState::Running => "Running",
+        HostState::Paused => "Paused",
+        HostState::Stopping => "Stopping",
+        HostState::Crashed => "Crashed",
+        HostState::Stopped => "Stopped",
+    }
+}
+
+fn parse_host_state(s: &str) -> Result<HostState, String> {
+    match s.trim() {
+        "Starting" => Ok(HostState::Starting),
+        "LoadingWorld" => Ok(HostState::LoadingWorld),
+        "Running" => Ok(HostState::Running),
+        "Paused" => Ok(HostState::Paused),
+        "Stopping" => Ok(HostState::Stopping),
+        "Crashed" => Ok(HostState::Crashed),
+        "Stopped" => Ok(HostState::Stopped),
+        outro => Err(format!("HostState provisorio invalido: {:?}", outro)),
+    }
+}
+
+fn connection_status_name(s: ConnectionStatus) -> &'static str {
+    match s {
+        ConnectionStatus::Disconnected => "Disconnected",
+        ConnectionStatus::Connecting => "Connecting",
+        ConnectionStatus::Connected => "Connected",
+        ConnectionStatus::Play => "Play",
+    }
+}
+
+fn parse_connection_status(s: &str) -> Result<ConnectionStatus, String> {
+    match s.trim() {
+        "Disconnected" => Ok(ConnectionStatus::Disconnected),
+        "Connecting" => Ok(ConnectionStatus::Connecting),
+        "Connected" => Ok(ConnectionStatus::Connected),
+        "Play" => Ok(ConnectionStatus::Play),
+        outro => Err(format!("ConnectionStatus provisorio invalido: {:?}", outro)),
+    }
+}
+
+fn error_code_name(c: ErrorCode) -> &'static str {
+    match c {
+        ErrorCode::None => "None",
+        ErrorCode::ProtocolVersionMismatch => "ProtocolVersionMismatch",
+        ErrorCode::InvalidSessionToken => "InvalidSessionToken",
+        ErrorCode::MalformedFrame => "MalformedFrame",
+        ErrorCode::RequestTimeout => "RequestTimeout",
+        ErrorCode::HostNotReady => "HostNotReady",
+        ErrorCode::UnknownCommand => "UnknownCommand",
+        ErrorCode::InternalError => "InternalError",
+    }
+}
+
+fn parse_error_code(s: &str) -> Result<ErrorCode, String> {
+    match s.trim() {
+        "None" => Ok(ErrorCode::None),
+        "ProtocolVersionMismatch" => Ok(ErrorCode::ProtocolVersionMismatch),
+        "InvalidSessionToken" => Ok(ErrorCode::InvalidSessionToken),
+        "MalformedFrame" => Ok(ErrorCode::MalformedFrame),
+        "RequestTimeout" => Ok(ErrorCode::RequestTimeout),
+        "HostNotReady" => Ok(ErrorCode::HostNotReady),
+        "UnknownCommand" => Ok(ErrorCode::UnknownCommand),
+        "InternalError" => Ok(ErrorCode::InternalError),
+        outro => Err(format!("ErrorCode provisorio invalido: {:?}", outro)),
+    }
+}
+
 pub fn encode_hello_provisional(h: &Hello) -> Vec<u8> {
     let v = h.version.unwrap_or_default();
     let linha = format!(

@@ -802,20 +802,30 @@ pub fn find_unknown_keys(
 pub fn audit_unknown_keys(value: &serde_json::Value) -> Vec<String> {
     let mut unknown = find_unknown_keys(value, &ROOT_KEYS, "");
 
-    let sub_objects: [(&str, [&str; 6]); 4] = [
+    let sub_objects: [(&str, &[&str]); 4] = [
         (
             "target_decision",
-            ["route", "confidence", "reasons", "signals", "", ""],
+            &["route", "confidence", "reasons", "signals"],
         ),
-        ("source", ["file_name", "sha256", "size_bytes", "entry_count", "", ""]),
+        ("source", &["file_name", "sha256", "size_bytes", "entry_count"]),
         (
             "mod",
-            ["id", "name", "version", "description", "authors", "license"],
+            &[
+                "id",
+                "name",
+                "version",
+                "description",
+                "authors",
+                "license",
+                "homepage",
+                "loaders",
+                "minecraft_version_range",
+                "environment",
+                "dependencies",
+                "nested_jars",
+            ],
         ),
-        (
-            "modpack",
-            ["name", "jar_count", "entries", "", "", ""],
-        ),
+        ("modpack", &["name", "jar_count", "entries"]),
     ];
     for (name, keys) in sub_objects.iter() {
         let allowed: Vec<&str> = keys.iter().copied().filter(|k| !k.is_empty()).collect();

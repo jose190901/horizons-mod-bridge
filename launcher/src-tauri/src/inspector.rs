@@ -33,6 +33,7 @@
 //! O primeiro ancestral que contem o marcador do projeto vence; isso evita
 //! cair no repositorio errado.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -115,6 +116,7 @@ impl std::fmt::Display for InspectorError {
 impl std::error::Error for InspectorError {}
 
 /// Resultado bruto de uma inspecao bem-sucedida.
+#[derive(Debug, Clone)]
 pub struct InspectOutcome {
     pub manifest: ModManifest,
     pub unknown_keys: Vec<String>,
@@ -390,7 +392,10 @@ pub fn inspect_jar(
             ))
         })
     } else {
-        Err(InspectorError::NoManifest { stdout, stderr })
+        Err(InspectorError::NoManifest {
+            stdout: stdout.clone(),
+            stderr: stderr.clone(),
+        })
     };
     let _ = std::fs::remove_file(&out_path);
     let raw = raw?;

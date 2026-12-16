@@ -11,17 +11,24 @@ Idioma: comentarios e documentos em portugues do Brasil.
 
 ## 0. ESTADO ATUAL — LEIA ANTES DE QUALQUER COISA
 
-> **NAO IMPLEMENTADO E NAO SERIALIZADO. Nada disto foi compilado nem executado.**
+> **IMPLEMENTADO SO PARCIALMENTE: transporte compilado e testado ao vivo; mensagens em
+> formato provisorio de texto, nao FlatBuffers.**
 >
-> - `flatc` **nao esta instalado** neste ambiente. Nenhum codigo FlatBuffers foi gerado.
-> - `javac`, `cargo` e `rustc` **nao estao instalados**. O host Java e o receptor Rust
->   deste repositorio sao **esqueletos escritos a mao**, revisados por leitura humana.
-> - O que **JA foi verificado automaticamente** (Python 3.12, `bridge/tools/verify_framing.py`):
->   o CRC-32 (valor de checagem do zlib), o enquadramento ida-e-volta nos casos de borda,
->   e a tabela CRC do Rust comparada com `zlib.crc32`. Rode o script para reproduzir.
-> - O que **NAO foi verificado**: compilacao de Java e de Rust, comportamento real de
->   socket, handshake de ponta a ponta, e qualquer coisa que dependa de carregar o
->   Minecraft (isso exige um host de loader Fabric/NeoForge, impossivel sem a toolchain).
+> - `flatc` esta instalado (`tools/setup-toolchain.ps1`), mas **nenhum codigo FlatBuffers foi
+>   gerado** ainda.
+> - `javac` (Temurin JDK 21) e `cargo`/`rustc` (Rust 1.100.1) estao instalados. O host Java
+>   compila com `javac -Xlint:all` sem erros; o receptor Rust passa `cargo test --offline`
+>   (29 testes) e `cargo build`.
+> - **Verificado ao vivo** (`bridge/tools/smoke_java_rust.py`): socket TCP loopback real,
+>   linha READY, handshake `Hello`/`HelloAck` dos dois lados, `Heartbeat` bidirecional
+>   (>=2 do receptor decodificados pelo host, >=1 do host decodificado pelo receptor) e
+>   encerramento limpo do receptor (saida 0) quando o host morre.
+> - Corrigidos durante o teste ao vivo: leitura de frame no Rust com timeout de socket
+>   (perda de bytes em leitura parcial), agendamento do `Heartbeat` do host, e nome de tipo
+>   do `Envelope` (`HEARTBEAT` vs `Heartbeat`).
+> - O que **NAO foi verificado**: qualquer coisa que dependa de carregar o Minecraft (isso
+>   exige um host de loader Fabric/NeoForge), entrega garantida em congestao/backpressure e
+>   deteccao de host morto pelo lado Java apos timeout de `Heartbeat`.
 >
 > Comando de geracao de codigo (quando houver `flatc`, com rede/instalacao):
 >
@@ -511,27 +518,29 @@ erro mais bobo e mais provavel. O script conta diretivas por chamada e confere c
 
 ### 10.6 O que estes scripts NAO provam
 
-- **Nada foi compilado.** `javac` e `cargo` nao existem aqui. Erros de compilacao (tipo,
-  assinatura, import) so apareceriam no build.
-- Nenhum **socket real** foi aberto; bind, accept, timeouts e `TerminateProcess` nao foram
-  exercitados.
-- Os scripts sao **modelos** das implementacoes, escritos a partir delas; uma divergencia entre
-  o modelo e o codigo real nao seria detectada automaticamente (por isso os dois ultimos scripts
-  fazem analise **do fonte**, e nao so do modelo).
-- FlatBuffers nao esta em lugar nenhum: o payload e opaco.
+- **Estes scripts nao provam compilacao.** `javac`/`cargo` existem agora e o build real e o
+  teste de fumaca (`bridge/tools/smoke_java_rust.py`) cobrem isso separadamente; os scripts
+  sao **modelos** das implementacoes, e uma divergencia entre modelo e codigo real nao seria
+  detectada automaticamente (por isso os dois ultimos scripts fazem analise **do fonte**).
+- **Sockets reais**: o teste de fumaca abre socket real, bind/accept em `127.0.0.1`, handshake
+  e `Heartbeat` bidirecional. Ainda nao cobre congestao/backpressure, `TerminateProcess` no
+  meio de um frame, nem todos os testes negativos do checklist.
+- FlatBuffers nao esta em lugar nenhum: o payload e opaco para os scripts; o formato real
+  hoje e o provisorio de texto (secao 0).
 
 Ver secao 0.
 
-## 11. Checklist de integracao (para quando houver toolchain)
+## 11. Checklist de integracao
 
 - [ ] Instalar `flatc` e gerar `--java`/`--rust`; substituir `ProtocolStubs.java` e `proto.rs`.
-- [ ] `javac -d out *.java` no `bridge/host` (e `jar --create --file horizons-host.jar -C out .`).
-- [ ] `cargo build` e `cargo test` em `bridge/receiver` (o teste do CRC deve passar: `0xCBF43926`).
-- [ ] Teste de fumaca: subir o host, ler a linha READY, conectar com o receptor Rust
-      (payload sintetico), verificar `Hello`/`HelloAck`.
-- [ ] Injetar `Hello` com token errado -> `HelloAck{ok=false}` e fechamento (teste negativo).
+- [x] `javac -d out *.java` no `bridge/host` (e `jar --create --file horizons-host.jar -C out .`).
+- [x] `cargo build` e `cargo test` em `bridge/receiver` (o teste do CRC deve passar: `0xCBF43926`).
+- [x] Teste de fumaca: subir o host, ler a linha READY, conectar com o receptor Rust
+      (payload real), verificar `Hello`/`HelloAck` e `Heartbeat` bidirecional.
+- [x] Injetar `Hello` com token errado -> `HelloAck{ok=false}` e fechamento (teste negativo).
 - [ ] Injetar frame com CRC errado -> `MalformedFrame` e fechamento.
 - [ ] Injetar `payload_len = MAX_PAYLOAD + 1` -> rejeicao sem alocar 4 GiB.
-- [ ] Teste de derrubada do host (mata o processo Java) -> Rust detecta `heartbeat_timeout_ms`.
+- [x] Teste de derrubada do host (mata o processo Java) -> receptor sai com codigo 0 (EOF).
+- [ ] Confirmar deteccao de `heartbeat_timeout_ms` pelo lado Java.
 - [ ] Teste de worlds: `Command{name:"world.load"}` com `args_json` real.
 - [ ] Rodar tudo com `127.0.0.1` e confirmar que `netstat` nao mostra bind em `0.0.0.0`.

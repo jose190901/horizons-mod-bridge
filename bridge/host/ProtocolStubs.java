@@ -550,6 +550,464 @@ public final class ProtocolStubs {
     }
 
     // =====================================================================
+    // Codificacao provisoria de Envelope pos-handshake (texto; sera descartada)
+    // =====================================================================
+    //
+    // Formato IDENTICO ao de `encode_envelope_provisional`/`decode_envelope_provisional`
+    // em `bridge/receiver/src/proto.rs`:
+    //     E|<TYPE>|<major>.<minor>|<campo>|<campo>|...
+    //   - inteiros: decimal;
+    //   - bool: 1/0;
+    //   - float: 8 digitos hex MAIUSCULOS (IEEE-754 bits, `f32.to_bits`);
+    //   - string: entre aspas duplas, com `\` e `"` escapados por `\` e bytes fora de
+    //     0x20..0x7E (inclusive UTF-8 multi-byte) como `%XX` maiusculo por byte;
+    //   - tabela aninhada (PlayerInfo/Transform): string entre aspas com prefixo P| / T|.
+
+    /**
+     * Codifica um {@link Envelope} no formato provisorio de texto. {@code null} em campos
+     * opcionais vira {@code ""}. E o par Java de {@code encode_envelope_provisional} do Rust.
+     */
+    public static byte[] encodeEnvelopeProvisional(Envelope env) {
+        if (env == null || env.body == null) {
+            throw new IllegalArgumentException("Envelope.body e obrigatorio");
+        }
+        ProtocolVersion v = (env.version == null) ? new ProtocolVersion() : env.version;
+        StringBuilder sb = new StringBuilder(64);
+        sb.append("E|").append(bodyTypeName(env.body)).append('|')
+                .append(v.major).append('.').append(v.minor);
+        MessageBody body = env.body;
+        if (body instanceof StateChanged) {
+            StateChanged s = (StateChanged) body;
+            sb.append('|').append(s.state == null ? HostState.Starting : s.state)
+                    .append('|').append(f32Hex(s.progress))
+                    .append('|').append(quoted(opt(s.detail)));
+        } else if (body instanceof Heartbeat) {
+            Heartbeat h = (Heartbeat) body;
+            sb.append('|').append(h.uptimeMs)
+                    .append('|').append(h.tickCount)
+                    .append('|').append(h.pendingRequests);
+        } else if (body instanceof WorldSnapshot) {
+            WorldSnapshot w = (WorldSnapshot) body;
+            sb.append('|').append(w.sequence)
+                    .append('|').append(w.gameTime)
+                    .append('|').append(quoted(w.player == null ? "" : encodePlayerInfo(w.player)))
+                    .append('|').append(quoted(w.transform == null ? "" : encodeTransform(w.transform)))
+                    .append('|').append(w.loadedChunkCount)
+                    .append('|').append(w.entityCount)
+                    .append('|').append(f32Hex(w.tps));
+        } else if (body instanceof InputCommand) {
+            InputCommand i = (InputCommand) body;
+            sb.append('|').append(i.requestId)
+                    .append('|').append(quoted(opt(i.playerUuid)))
+                    .append('|').append(quoted(i.action))
+                    .append('|').append(i.pressed ? "1" : "0")
+                    .append('|').append(f32Hex(i.magnitude));
+        } else if (body instanceof ChatMessage) {
+            ChatMessage c = (ChatMessage) body;
+            sb.append('|').append(c.requestId)
+                    .append('|').append(quoted(opt(c.playerUuid)))
+                    .append('|').append(quoted(c.text));
+        } else if (body instanceof Command) {
+            Command c = (Command) body;
+            sb.append('|').append(c.requestId)
+                    .append('|').append(quoted(c.name))
+                    .append('|').append(quoted(opt(c.argsJson)));
+        } else if (body instanceof CommandResult) {
+            CommandResult r = (CommandResult) body;
+            sb.append('|').append(r.requestId)
+                    .append('|').append(r.success ? "1" : "0")
+                    .append('|').append(quoted(opt(r.resultJson)))
+                    .append('|').append(quoted(opt(r.errorCode)))
+                    .append('|').append(quoted(opt(r.errorMessage)));
+        } else if (body instanceof GameEvent) {
+            GameEvent e = (GameEvent) body;
+            sb.append('|').append(e.sequence)
+                    .append('|').append(quoted(e.eventType))
+                    .append('|').append(quoted(opt(e.payloadJson)));
+        } else if (body instanceof ProtocolError) {
+            ProtocolError e = (ProtocolError) body;
+            sb.append('|').append(e.requestId)
+                    .append('|').append(e.code == null ? ErrorCode.None : e.code)
+                    .append('|').append(quoted(opt(e.message)))
+                    .append('|').append(e.recoverable ? "1" : "0");
+        } else if (body instanceof Hello) {
+            Hello h = (Hello) body;
+            ProtocolVersion hv = (h.version == null) ? new ProtocolVersion() : h.version;
+            sb.append('|').append(hv.major).append('.').append(hv.minor)
+                    .append('|').append(quoted(h.role))
+                    .append('|').append(quoted(h.sessionToken))
+                    .append('|').append(quoted(h.minecraftVersion))
+                    .append('|').append(quoted(h.loader));
+        } else if (body instanceof HelloAck) {
+            HelloAck a = (HelloAck) body;
+            ProtocolVersion av = (a.version == null) ? new ProtocolVersion() : a.version;
+            sb.append('|').append(a.ok ? "1" : "0")
+                    .append('|').append(av.major).append('.').append(av.minor)
+                    .append('|').append(quoted(opt(a.rejectReason)));
+        } else {
+            throw new IllegalArgumentException("MessageBody desconhecido: " + body.getClass());
+        }
+        return sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Codifica um {@code Heartbeat} como Envelope provisorio (atalho usado no laco do host). */
+    public static byte[] encodeHeartbeatProvisional(Heartbeat hb) {
+        Envelope env = new Envelope(hb);
+        env.version = new ProtocolVersion(PROTOCOL_MAJOR, PROTOCOL_MINOR);
+        return encodeEnvelopeProvisional(env);
+    }
+
+    /**
+     * Decodifica a linha provisoria produzida por {@code encode_envelope_provisional}.
+     *
+     * @throws java.io.IOException se o texto/versao/tipo/campos nao casarem
+     */
+    public static Envelope decodeEnvelopeProvisional(byte[] payload) throws java.io.IOException {
+        String texto = new String(payload, java.nio.charset.StandardCharsets.UTF_8);
+        java.util.List<String> campos = splitPipeFields(texto);
+        if (campos.size() < 3) {
+            throw new java.io.IOException("Envelope provisorio com " + campos.size()
+                    + " campos, esperava ao menos 3");
+        }
+        if (!"E".equals(campos.get(0).trim())) {
+            throw new java.io.IOException("Envelope provisorio: tag inesperada " + campos.get(0));
+        }
+        Envelope env = new Envelope();
+        env.version = parseVersion(campos.get(2), "Envelope.version");
+        env.body = decodeBodyFields(campos.get(1), campos, 3);
+        return env;
+    }
+
+    /** Normaliza o nome do tipo de corpo para a forma canonica PascalCase do `.fbs`. */
+    private static String normalizarTipo(String tipo) {
+        if (tipo == null) {
+            return "";
+        }
+        String t = tipo.trim();
+        switch (t.toUpperCase(java.util.Locale.ROOT)) {
+            case "HELLO": return "Hello";
+            case "HELLO_ACK": return "HelloAck";
+            case "STATE_CHANGED": return "StateChanged";
+            case "HEARTBEAT": return "Heartbeat";
+            case "WORLD_SNAPSHOT": return "WorldSnapshot";
+            case "INPUT_COMMAND": return "InputCommand";
+            case "CHAT_MESSAGE": return "ChatMessage";
+            case "COMMAND": return "Command";
+            case "COMMAND_RESULT": return "CommandResult";
+            case "GAME_EVENT": return "GameEvent";
+            case "PROTOCOL_ERROR": return "ProtocolError";
+            default: return t;
+        }
+    }
+
+    private static String bodyTypeName(MessageBody body) {
+        // O padrao provisorio (compartilhado com o Rust) usa os nomes PascalCase do `.fbs`
+        // ("Heartbeat", "Hello", ...), nao os nomes dos enums Java (BodyType.HEARTBEAT).
+        switch (body.bodyType()) {
+            case HELLO: return "Hello";
+            case HELLO_ACK: return "HelloAck";
+            case STATE_CHANGED: return "StateChanged";
+            case HEARTBEAT: return "Heartbeat";
+            case WORLD_SNAPSHOT: return "WorldSnapshot";
+            case INPUT_COMMAND: return "InputCommand";
+            case CHAT_MESSAGE: return "ChatMessage";
+            case COMMAND: return "Command";
+            case COMMAND_RESULT: return "CommandResult";
+            case GAME_EVENT: return "GameEvent";
+            case PROTOCOL_ERROR: return "ProtocolError";
+        }
+        return body.bodyType().name();
+    }
+
+    private static MessageBody decodeBodyFields(String tipo, java.util.List<String> c, int base)
+            throws java.io.IOException {
+        int n = c.size() - base;
+        // Aceita tanto o nome canonico ("Heartbeat") quanto o nome do enum Java ("HEARTBEAT"),
+        // para tolerar peers que sigam o `.fbs` de qualquer forma.
+        String tipoNorm = normalizarTipo(tipo);
+        switch (tipoNorm) {
+            case "Heartbeat": {
+                if (n != 3) throw new java.io.IOException("Heartbeat provisorio com " + n + " campos");
+                Heartbeat h = new Heartbeat();
+                h.uptimeMs = parseLong(c.get(base));
+                h.tickCount = parseLong(c.get(base + 1));
+                h.pendingRequests = (int) parseLong(c.get(base + 2));
+                return h;
+            }
+            case "StateChanged": {
+                if (n != 3) throw new java.io.IOException("StateChanged provisorio com " + n + " campos");
+                StateChanged s = new StateChanged();
+                s.state = HostState.valueOf(c.get(base).trim());
+                s.progress = parseF32Hex(c.get(base + 1));
+                s.detail = unquote(c.get(base + 2));
+                return s;
+            }
+            case "WorldSnapshot": {
+                if (n != 7) throw new java.io.IOException("WorldSnapshot provisorio com " + n + " campos");
+                WorldSnapshot w = new WorldSnapshot();
+                w.sequence = parseLong(c.get(base));
+                w.gameTime = parseLong(c.get(base + 1));
+                String ptxt = unquote(c.get(base + 2));
+                w.player = ptxt.isEmpty() ? null : decodePlayerInfo(ptxt);
+                String ttxt = unquote(c.get(base + 3));
+                w.transform = ttxt.isEmpty() ? null : decodeTransform(ttxt);
+                w.loadedChunkCount = (int) parseLong(c.get(base + 4));
+                w.entityCount = (int) parseLong(c.get(base + 5));
+                w.tps = parseF32Hex(c.get(base + 6));
+                return w;
+            }
+            case "InputCommand": {
+                if (n != 5) throw new java.io.IOException("InputCommand provisorio com " + n + " campos");
+                InputCommand i = new InputCommand();
+                i.requestId = parseLong(c.get(base));
+                i.playerUuid = unquote(c.get(base + 1));
+                i.action = unquote(c.get(base + 2));
+                i.pressed = parseBool(c.get(base + 3));
+                i.magnitude = parseF32Hex(c.get(base + 4));
+                return i;
+            }
+            case "ChatMessage": {
+                if (n != 3) throw new java.io.IOException("ChatMessage provisorio com " + n + " campos");
+                ChatMessage m = new ChatMessage();
+                m.requestId = parseLong(c.get(base));
+                m.playerUuid = unquote(c.get(base + 1));
+                m.text = unquote(c.get(base + 2));
+                return m;
+            }
+            case "Command": {
+                if (n != 3) throw new java.io.IOException("Command provisorio com " + n + " campos");
+                Command cmd = new Command();
+                cmd.requestId = parseLong(c.get(base));
+                cmd.name = unquote(c.get(base + 1));
+                cmd.argsJson = unquote(c.get(base + 2));
+                return cmd;
+            }
+            case "CommandResult": {
+                if (n != 5) throw new java.io.IOException("CommandResult provisorio com " + n + " campos");
+                CommandResult r = new CommandResult();
+                r.requestId = parseLong(c.get(base));
+                r.success = parseBool(c.get(base + 1));
+                r.resultJson = unquote(c.get(base + 2));
+                r.errorCode = unquote(c.get(base + 3));
+                r.errorMessage = unquote(c.get(base + 4));
+                return r;
+            }
+            case "GameEvent": {
+                if (n != 3) throw new java.io.IOException("GameEvent provisorio com " + n + " campos");
+                GameEvent e = new GameEvent();
+                e.sequence = parseLong(c.get(base));
+                e.eventType = unquote(c.get(base + 1));
+                e.payloadJson = unquote(c.get(base + 2));
+                return e;
+            }
+            case "ProtocolError": {
+                if (n != 4) throw new java.io.IOException("ProtocolError provisorio com " + n + " campos");
+                ProtocolError e = new ProtocolError();
+                e.requestId = parseLong(c.get(base));
+                e.code = ErrorCode.valueOf(c.get(base + 1).trim());
+                e.message = unquote(c.get(base + 2));
+                e.recoverable = parseBool(c.get(base + 3));
+                return e;
+            }
+            case "Hello": {
+                if (n != 5) throw new java.io.IOException("Hello provisorio com " + n + " campos");
+                Hello h = new Hello();
+                h.version = parseVersion(c.get(base), "Hello.version");
+                h.role = unquote(c.get(base + 1));
+                h.sessionToken = unquote(c.get(base + 2));
+                h.minecraftVersion = unquote(c.get(base + 3));
+                h.loader = unquote(c.get(base + 4));
+                return h;
+            }
+            case "HelloAck": {
+                if (n != 3) throw new java.io.IOException("HelloAck provisorio com " + n + " campos");
+                HelloAck a = new HelloAck();
+                a.ok = parseBool(c.get(base));
+                a.version = parseVersion(c.get(base + 1), "HelloAck.version");
+                a.rejectReason = unquote(c.get(base + 2));
+                return a;
+            }
+            default:
+                throw new java.io.IOException("message body provisorio desconhecido: " + tipo);
+        }
+    }
+
+    private static String encodePlayerInfo(PlayerInfo p) {
+        return "P|" + quoted(p.name) + "|" + quoted(opt(p.uuid)) + "|" + f32Hex(p.health)
+                + "|" + quoted(opt(p.heldItem)) + "|"
+                + (p.connection == null ? ConnectionStatus.Disconnected : p.connection);
+    }
+
+    private static PlayerInfo decodePlayerInfo(String txt) throws java.io.IOException {
+        java.util.List<String> c = splitPipeFields(txt);
+        if (c.size() != 6 || !"P".equals(c.get(0))) {
+            throw new java.io.IOException("PlayerInfo provisorio invalido");
+        }
+        PlayerInfo p = new PlayerInfo();
+        p.name = unquote(c.get(1));
+        p.uuid = unquote(c.get(2));
+        p.health = parseF32Hex(c.get(3));
+        p.heldItem = unquote(c.get(4));
+        p.connection = ConnectionStatus.valueOf(c.get(5).trim());
+        return p;
+    }
+
+    private static String encodeTransform(Transform t) {
+        String pos = "";
+        if (t.position != null) {
+            pos = f32Hex(t.position.x) + "," + f32Hex(t.position.y) + "," + f32Hex(t.position.z);
+        }
+        return "T|" + quoted(pos) + "|" + f32Hex(t.yaw) + "|" + f32Hex(t.pitch)
+                + "|" + quoted(opt(t.dimension));
+    }
+
+    private static Transform decodeTransform(String txt) throws java.io.IOException {
+        java.util.List<String> c = splitPipeFields(txt);
+        if (c.size() != 5 || !"T".equals(c.get(0))) {
+            throw new java.io.IOException("Transform provisorio invalido");
+        }
+        Transform t = new Transform();
+        String posTxt = unquote(c.get(1));
+        if (posTxt.isEmpty()) {
+            t.position = null;
+        } else {
+            String[] xyz = posTxt.split(",", -1);
+            if (xyz.length != 3) throw new java.io.IOException("Transform.position invalida");
+            t.position = new Vec3(parseF32Hex(xyz[0]), parseF32Hex(xyz[1]), parseF32Hex(xyz[2]));
+        }
+        t.yaw = parseF32Hex(c.get(2));
+        t.pitch = parseF32Hex(c.get(3));
+        t.dimension = unquote(c.get(4));
+        return t;
+    }
+
+    private static String opt(String s) {
+        return s == null ? "" : s;
+    }
+
+    /** Aspas duplas + escapes identicos a `quoted()` do Rust. */
+    private static String quoted(String s) {
+        String v = (s == null) ? "" : s;
+        StringBuilder sb = new StringBuilder(v.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < v.length(); i++) {
+            char ch = v.charAt(i);
+            if (ch == '\\') {
+                sb.append("\\\\");
+            } else if (ch == '"') {
+                sb.append("\\\"");
+            } else if (ch >= 0x20 && ch <= 0x7E) {
+                sb.append(ch);
+            } else {
+                // Byte a byte em UTF-8: identico ao `for b in s.bytes()` do Rust.
+                byte[] bytes = String.valueOf(ch).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                for (byte b : bytes) {
+                    sb.append(String.format("%%%02X", b & 0xFF));
+                }
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    private static String unquote(String s) throws java.io.IOException {
+        String t = s.trim();
+        if (t.length() < 2 || t.charAt(0) != '"' || t.charAt(t.length() - 1) != '"') {
+            throw new java.io.IOException("string provisoria nao esta entre aspas");
+        }
+        String inner = t.substring(1, t.length() - 1);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(inner.length());
+        int i = 0;
+        while (i < inner.length()) {
+            char ch = inner.charAt(i);
+            if (ch == '\\') {
+                if (i + 1 >= inner.length()) throw new java.io.IOException("escape truncado");
+                char nxt = inner.charAt(i + 1);
+                if (nxt == '\\') {
+                    out.write('\\');
+                } else if (nxt == '"') {
+                    out.write('"');
+                } else {
+                    throw new java.io.IOException("escape desconhecido: \\" + nxt);
+                }
+                i += 2;
+            } else if (ch == '%' && i + 2 < inner.length()) {
+                int hi = Character.digit(inner.charAt(i + 1), 16);
+                int lo = Character.digit(inner.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) throw new java.io.IOException("escape %XX invalido");
+                out.write((hi << 4) | lo);
+                i += 3;
+            } else if (ch <= 0x7F) {
+                out.write(ch);
+                i++;
+            } else {
+                // Texto literal fora de ASCII (o lado Rust trabalha em bytes; aceitamos UTF-8).
+                byte[] bytes = String.valueOf(ch).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                out.write(bytes, 0, bytes.length);
+                i++;
+            }
+        }
+        return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Quebra nos `|` de nivel superior, respeitando `"..."` com `\\`/`\"`. */
+    private static java.util.List<String> splitPipeFields(String texto) throws java.io.IOException {
+        java.util.List<String> campos = new java.util.ArrayList<>();
+        StringBuilder atual = new StringBuilder();
+        boolean emAspas = false;
+        int i = 0;
+        while (i < texto.length()) {
+            char ch = texto.charAt(i);
+            if (emAspas && ch == '\\') {
+                if (i + 1 >= texto.length()) throw new java.io.IOException("escape truncado dentro de aspas");
+                atual.append(ch).append(texto.charAt(i + 1));
+                i += 2;
+                continue;
+            }
+            if (ch == '"') {
+                emAspas = !emAspas;
+                atual.append(ch);
+            } else if (ch == '|' && !emAspas) {
+                campos.add(atual.toString());
+                atual.setLength(0);
+            } else {
+                atual.append(ch);
+            }
+            i++;
+        }
+        if (emAspas) throw new java.io.IOException("aspas nao fechadas");
+        campos.add(atual.toString());
+        return campos;
+    }
+
+    private static boolean parseBool(String s) throws java.io.IOException {
+        String t = s.trim();
+        if ("1".equals(t)) return true;
+        if ("0".equals(t)) return false;
+        throw new java.io.IOException("bool provisorio invalido: " + s);
+    }
+
+    private static String f32Hex(float v) {
+        return String.format("%08X", Float.floatToRawIntBits(v));
+    }
+
+    private static float parseF32Hex(String s) throws java.io.IOException {
+        try {
+            return Float.intBitsToFloat((int) Long.parseLong(s.trim(), 16));
+        } catch (NumberFormatException e) {
+            throw new java.io.IOException("float f32 provisorio invalido: " + s);
+        }
+    }
+
+    private static long parseLong(String s) throws java.io.IOException {
+        try {
+            return Long.parseLong(s.trim());
+        } catch (NumberFormatException e) {
+            throw new java.io.IOException("inteiro provisorio invalido: " + s);
+        }
+    }
+
+    // =====================================================================
     // Utilitarios de escape do formato provisorio
     // =====================================================================
 

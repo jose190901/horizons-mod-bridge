@@ -188,14 +188,13 @@ O alvo é posicional; `--out` é obrigatório. O launcher chama um jar por vez
 
 ## Limitações conhecidas (leia antes de usar)
 
-1. **Nada aqui foi compilado.** O ambiente onde este código foi escrito não
-   tinha `cargo`/`rustc` nem rede, portanto **não houve `cargo build`,
-   `cargo check` nem `cargo test`**, e **não houve `npm install` /
-   `npx tsc --noEmit`**. Os tipos Rust e TypeScript foram revisados
-   manualmente (script de verificação de parênteses e comparação de campos
-   serde vs. schema JSON), o que reduz mas **não elimina** a chance de
-   pequenos erros de compilação. Os primeiros comandos a rodar em uma máquina
-   com toolchain: `cargo check` e `npm run typecheck`.
+1. **Compilação e testes (feitos no toolchain instalado).** `cargo check` e
+   `cargo test --lib` passam (**30 testes**); `npm install`, `npx tsc --noEmit`
+   e `npx vite build` passam. O build completo do instalador Tauri (`cargo tauri build`)
+   não foi executado. Corrigidos erros reais de compilação: `ModState` sem
+   `PartialEq/Eq`, `inspect` fora de escopo em `inspector.rs`, `InspectOutcome` sem
+   `Debug`, e `audit_unknown_keys` permitindo só 6 dos 12 campos do schema em
+   `manifest.rs`.
 2. **A decodificação FlatBuffers não existe.** `bridge_monitor.rs` implementa
    transporte (TCP loopback), framing e CRC32 conforme o contrato, e entrega o
    payload cru. Os pontos de extensão estão marcados com `TODO(flatc)` (em

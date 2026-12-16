@@ -2,13 +2,15 @@
 
 > **ESTE HOST NAO CARREGA O MINECRAFT.**
 >
-> Ele **nao** e o host de integracao real. E um **esboco de transporte**: prova (por inspecao,
-> quando compilado) que o enquadramento `[u32 LE len][payload][u32 LE crc32]`, a linha READY no
-> stdout, o token de sessao e o handshake `Hello`/`HelloAck` funcionam **sem** depender do jogo.
+> Ele **nao** e o host de integracao real. E um **esboco de transporte**: prova que o
+> enquadramento `[u32 LE len][payload][u32 LE crc32]`, a linha READY no stdout, o token de
+> sessao e o handshake `Hello`/`HelloAck` funcionam **sem** depender do jogo.
 >
 > Nao ha `net.minecraft.*`, nao ha Fabric, nao ha NeoForge, nao ha mundo, nao ha tick, nao ha GUI.
 >
-> **Nada aqui foi compilado.** `javac` **nao esta instalado** neste ambiente (sem JDK, sem rede).
+> **Compilado e testado ao vivo** com o Temurin JDK 21 (`javac -Xlint:all` sem erros) e o
+> teste `bridge/tools/smoke_java_rust.py` contra o receptor Rust compilado (handshake +
+> Heartbeat bidirecional). Antes o ambiente nao tinha JDK.
 
 ---
 
@@ -45,13 +47,18 @@ laco manual de `String.format("%02x", b)`.
 - **Nao carrega o Minecraft.** Integrar de verdade exige um **host de loader** (docmod/entrypoint
   Fabric ou NeoForge, `dev launch`, mods de cliente/servidor, eventos de tick/rede), o que
   exige JDK, Gradle, Minecraft e rede — **impossivel neste ambiente**.
-- **Nao serializa FlatBuffers.** Nao existe `flatc` aqui. O handshake usa um formato
-  **provisorio de texto** (ver secao 5) que sera **descartado**.
-- **Nao tem heartbeat implementado.** As constantes estao definidas
-  (`HEARTBEAT_INTERVAL_MS`, `HEARTBEAT_TIMEOUT_MS`), mas nenhum thread envia `Heartbeat`;
-  o laco so loga timeouts. Ver TODO em `HorizonsHost#runReadLoop`.
+- **Nao serializa FlatBuffers.** Os stubs manuais (`ProtocolStubs`) usam um formato
+  **provisorio de texto** (secao 5) que sera **descartado** quando os stubs forem trocados pelos
+  gerados pelo `flatc`.
+- **Nao tem thread de heartbeat dedicada.** O proprio laco de leitura envia `Heartbeat`
+  (Envelope provisorio) a cada `HEARTBEAT_INTERVAL_MS = 1000`, com `Socket.setSoTimeout(READ_POLL_MS = 250)`
+  para acordar periodicamente mesmo com o cliente enviando frames; fecha o cliente apos
+  `HEARTBEAT_TIMEOUT_MS = 5000` sem nenhum frame. Descarta `Heartbeat` recebido como mensagem
+  comum (so loga).
 - **Nao tem backpressure, fila de pedidos, nem despacho de mensagens.** O payload apos o
-  handshake e opaco: so o CRC e validado.
+  handshake decodifica o `Envelope` provisorio para log; o despacho real tem TODO.
+- **Codigos de saida:** 0 EOF/normal, 3 timeout do `accept`, 4 handshake recusado, 6 `Hello`
+  ausente/invalido.
 
 ## 3. Compilar e empacotar (quando houver JDK 17+)
 
@@ -70,8 +77,9 @@ jar --create --file horizons-host.jar --main-class horizons.bridge.host.Horizons
 java -jar horizons-host.jar --loader none --world ./mundo
 ```
 
-> Os comandos acima **NAO foram executados** aqui. Nenhum `javac`/`java`/`jar` existe neste
-> ambiente.
+> Executado com o Temurin JDK 21 instalado (`javac -Xlint:all` sem erros; `FrameCodec` e
+> `HorizonsHost --help/--selftest` ok). O teste de fumaça ao vivo esta em
+> `bridge/tools/smoke_java_rust.py`.
 
 ## 4. A armadilha de byte order (o bug mais provavel)
 
@@ -106,14 +114,21 @@ caminho **errado** (`DataOutputStream`, BE) que **diverge** — os dois conferid
 
 ## 5. Formato provisorio do handshake (descartavel)
 
-Sem `flatc`, o `Hello`/`HelloAck` viaja como **texto UTF-8** dentro do payload enquadrado:
+Enquanto os stubs manuais existirem, `Hello`/`HelloAck` viajam como **texto UTF-8** dentro do
+payload enquadrado, e o pos-handshake usa `Envelope` provisorio:
 
 ```
 Hello    : H|<major>.<minor>|<role>|<session_token>|<minecraft_version>|<loader>
 HelloAck : A|<0|1>|<major>.<minor>|<reject_reason>
+Envelope : E|<Tipo>|<major>.<minor>|<campo>|<campo>|...
+Heartbeat: E|Heartbeat|1.0|<uptimeMs>|<tickCount>|<pendingRequests>
 ```
 
-Campos de texto usam escape percent: `%` -> `%25`, `|` -> `%7C`.
+Campos de texto usam escape percent: `%` -> `%25`, `|` -> `%7C`. O nome do tipo e o PascalCase
+do `.fbs` (`Heartbeat`, `StateChanged`, ...); o decoder Java tambem aceita o nome do enum
+(`HEARTBEAT`). O lado Rust (`bridge/receiver/src/proto.rs`) implementa o **mesmo** formato,
+escrito casando caracter por caracter; `ProtocolStubs.bodyTypeName` converte os enums Java
+para PascalCase (`HEARTBEAT` -> `Heartbeat`).
 
 O lado Rust (`bridge/receiver/src/proto.rs`) implementa o **mesmo** formato, escrito casando
 caracter por caracter. Quando o `flatc` existir:

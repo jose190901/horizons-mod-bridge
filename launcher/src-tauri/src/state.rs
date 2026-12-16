@@ -18,7 +18,7 @@ use crate::manifest::{ModManifest, Route, SUPPORTED_SCHEMA_VERSION};
 // ---------------------------------------------------------------------------
 
 /// Estado da inspecao de um jar.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModState {
     /// Jar aceito e manifest lido (kind='jar') com sucesso.

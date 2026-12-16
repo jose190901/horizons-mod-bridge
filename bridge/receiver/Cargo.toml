@@ -1,7 +1,8 @@
 # bridge/receiver/Cargo.toml
 # Receptor Rust da ponte Java <-> Rust (Horizons).
 #
-# Estado: ESQUELETO. Nao foi compilado nem testado (cargo/rustc ausentes e sem rede).
+# Estado: ESQUELETO compilado e testado com cargo/rustc 1.100.1 (stable MSVC):
+#   cargo build && cargo test  (29 testes passando). Ainda sem rede/flatc.
 #
 # Dependencias: NENHUMA, de proposito.
 #   - O CRC-32/ISO-HDLC e implementado inline em src/framing.rs (tabela `const fn` sobre o
