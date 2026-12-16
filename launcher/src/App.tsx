@@ -110,6 +110,22 @@ export default function App() {
     void api.resetMods().catch(() => undefined);
   }, []);
 
+  // Drag-and-drop nativo: com `dragDropEnabled: true`, o SO entrega os
+  // caminhos absolutos ao Rust (`WindowEvent::DragDrop`), que inspeciona e
+  // emite `drop-jars` para ca. O `File.path` do HTML5 nao existe no WebView2.
+  useEffect(() => {
+    const offDropped = api.onBackendEvent<ModEntry[]>(api.EVENT_DROP_JARS, (entries) => {
+      handleScanned(entries);
+    });
+    const offIgnored = api.onBackendEvent<string>(api.EVENT_DROP_IGNORED, (message) => {
+      setError(message);
+    });
+    return () => {
+      offDropped();
+      offIgnored();
+    };
+  }, [handleScanned]);
+
   // Impede que o Chromium abra o arquivo quando o drop acontece fora da area.
   useEffect(() => {
     const handler = (event: Event) => {

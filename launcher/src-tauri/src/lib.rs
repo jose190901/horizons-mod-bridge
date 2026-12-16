@@ -15,9 +15,52 @@ use std::sync::Arc;
 
 // `Manager` fornece `Builder::manage` e `AppHandle::state` (trait, nao tipo):
 // a importacao e OBRIGATORIA apesar de o nome nao aparecer como tipo.
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::state::AppState;
+
+/// Evento emitido pelo backend para o frontend quando jars sao soltos na
+/// janela (drag-and-drop nativo). Payload: `Vec<ModEntry>` como JSON.
+pub const EVENT_DROP_JARS: &str = "drop-jars";
+/// Evento com um unico `String` (motivo quando nada aproveitavel foi solto).
+pub const EVENT_DROP_IGNORED: &str = "drop-jars-ignored";
+
+/// Handler de `WindowEvent::DragDrop`.
+///
+/// Com `dragDropEnabled: true` (padrao), o WebView2 nao entrega o caminho real
+/// em `File.path` no HTML5 `drop`; o Tauri intercepta o arrasto do SO e
+/// repassa os caminhos absolutos aqui. Rodamos a mesma inspecao de
+/// `scan_jars` e emitimos o resultado para a UI.
+///
+/// A inspecao (hash + Python por jar) e bloqueante, entao roda numa thread
+/// propria para o handler retornar na hora e nao travar a thread de UI/eventos
+/// enquanto o inspetor processa jars grandes; o `Arc<AppState>` e clone barato.
+fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
+    // `DragDropEvent` e `#[non_exhaustive]`: casar so `Drop` com `if let`.
+    if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+        let shared: Arc<AppState> = Arc::clone(window.state::<Arc<AppState>>().inner());
+        let app = window.app_handle().clone();
+        let paths = paths.clone();
+        std::thread::spawn(move || {
+            let dropped = commands::dropped_jar_paths(&paths);
+            if dropped.is_empty() {
+                shared.push_log(
+                    "inspector",
+                    format!("[drop] {} caminho(s) ignorado(s): nenhum .jar", paths.len()),
+                );
+                let _ = app.emit(EVENT_DROP_IGNORED, "Nenhum arquivo .jar solto na janela.");
+                return;
+            }
+            let entries = commands::scan_jar_paths(shared.as_ref(), dropped);
+            if let Err(err) = app.emit(EVENT_DROP_JARS, &entries) {
+                shared.push_log(
+                    "inspector",
+                    format!("[drop] falha ao emitir evento: {}", err),
+                );
+            }
+        });
+    }
+}
 
 /// Handler de `RunEvent::Exit`: encerra os filhos para nao deixar processos
 /// orfaos (notadamente o host Java).
@@ -59,7 +102,7 @@ pub fn run() {
         ])
         .setup({
             let shared = Arc::clone(&shared);
-            move |app| {
+            move |_app| {
                 // Resolve a raiz do projeto uma vez, no boot.
                 let exe_dir = std::env::current_exe()
                     .ok()
@@ -80,7 +123,8 @@ pub fn run() {
                 }
                 Ok(())
             }
-        });
+        })
+        .on_window_event(on_window_event);
 
     builder
         .build(tauri::generate_context!())

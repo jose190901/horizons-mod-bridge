@@ -59,7 +59,15 @@ pub fn scan_jars(
     state: State<'_, SharedState>,
 ) -> Result<Vec<ModEntry>, String> {
     let shared: SharedState = state.inner().clone();
-    let root = project_root_from(shared.as_ref());
+    Ok(scan_jar_paths(shared.as_ref(), paths))
+}
+
+/// Logica de `scan_jars` sem o wrapper de comando.
+///
+/// Usada tambem pelo handler nativo de drag-and-drop (`lib.rs`), onde os
+/// caminhos chegam do SO (o `File` do WebView nao expoe o caminho real).
+pub fn scan_jar_paths(shared: &AppState, paths: Vec<String>) -> Vec<ModEntry> {
+    let root = project_root_from(shared);
 
     let settings = {
         let guard = match shared.settings.lock() {
@@ -161,7 +169,24 @@ pub fn scan_jars(
         mods.extend(entries.iter().cloned());
     }
 
-    Ok(entries)
+    entries
+}
+
+/// Extrai os caminhos de um `Drop` nativo, descartando o que nao interessa.
+///
+/// O SO entrega caminhos absolutos reais; aqui so filtramos por extensao
+/// (ou diretorio, cujos jars de primeiro nivel sao enumerados em seguida).
+pub fn dropped_jar_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| {
+            p.is_dir()
+                || p.extension()
+                    .map(|e| e.eq_ignore_ascii_case("jar"))
+                    .unwrap_or(false)
+        })
+        .map(|p| p.display().to_string())
+        .collect()
 }
 
 /// Converte a string da heuristica para `Route`.
@@ -408,5 +433,19 @@ mod tests {
         assert_eq!(route_from_str("bridge"), Route::Bridge);
         assert_eq!(route_from_str("rust_port"), Route::RustPort);
         assert_eq!(route_from_str("qualquer"), Route::ManualReview);
+    }
+
+    #[test]
+    fn dropped_paths_keep_absolute_jar_and_drop_other_files() {
+        let dir = std::env::temp_dir().join("horizons-drop-test-dir");
+        let _ = std::fs::create_dir_all(&dir);
+        let jar = dir.join("a.JAR");
+        let _ = std::fs::write(&jar, b"not-a-real-jar");
+        let txt = dir.join("notes.txt");
+        let dropped = dropped_jar_paths(&[jar.clone(), txt.clone(), dir.clone()]);
+        assert_eq!(dropped, vec![jar.display().to_string(), dir.display().to_string()]);
+        let _ = std::fs::remove_file(&jar);
+        let _ = std::fs::remove_file(&txt);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

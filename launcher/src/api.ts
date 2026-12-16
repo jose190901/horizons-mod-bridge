@@ -7,6 +7,7 @@
  */
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { listen as tauriListen } from '@tauri-apps/api/event';
 import type { AppStatus, ModEntry, Route } from './types';
 import { CONFIDENCE_THRESHOLD } from './types';
 
@@ -75,6 +76,45 @@ export function resetMods(): Promise<void> {
 
 export function listBridgeLines(): Promise<string[]> {
   return call<string[]>('list_bridge_lines', undefined);
+}
+
+// ---------------------------------------------------------------------------
+// Eventos nativos (drag-and-drop do SO)
+// ---------------------------------------------------------------------------
+
+/** Nome do evento emitido pelo backend com `ModEntry[]` de um drop. */
+export const EVENT_DROP_JARS = 'drop-jars';
+/** Nome do evento emitido pelo backend quando o drop nao tinha `.jar`. */
+export const EVENT_DROP_IGNORED = 'drop-jars-ignored';
+
+/**
+ * Registra um listener para um evento emitido pelo backend.
+ *
+ * Fora do Tauri (modo navegador) devolve um `unlisten` no-op: nao ha eventos
+ * nativos. O `listen` do Tauri e assincrono, entao retornamos uma funcao que
+ * cancela mesmo que a promessa ainda nao tenha resolvido.
+ */
+export function onBackendEvent<T>(
+  event: string,
+  handler: (payload: T) => void,
+): () => void {
+  if (!isTauri) {
+    return () => undefined;
+  }
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  void tauriListen<T>(event, (e) => handler(e.payload)).then((fn) => {
+    if (cancelled) {
+      fn();
+    } else {
+      unlisten = fn;
+    }
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+    unlisten = null;
+  };
 }
 
 // ---------------------------------------------------------------------------

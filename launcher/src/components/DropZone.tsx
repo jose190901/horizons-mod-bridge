@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent, KeyboardEvent } from 'react';
-import { scanJars } from '../api';
+import { isTauri, scanJars } from '../api';
 import type { ModEntry } from '../types';
 
 interface Props {
@@ -15,25 +15,41 @@ interface Props {
 /**
  * Area de arrastar e soltar `.jar`.
  *
- * No Tauri, o `File` do navegador NAO expoe o caminho real no Windows
- * (seguranca). Enquanto o plugin-dialog nao for adicionado, usamos
- * `file.path` quando o runtime injeta esse campo; caso contrario so o nome e
- * enviado e o backend responde com erro claro (jar nao encontrado).
+ * No Tauri (WebView2) o `File` do navegador NAO expoe o caminho real no
+ * Windows (seguranca). Por isso o arrasto e tratado em Rust via
+ * `WindowEvent::DragDrop` (ver `lib.rs`), que recebe os caminhos absolutos do
+ * SO, inspeciona e emite `drop-jars` para `App.tsx`. O `onDrop`/`onPick`
+ * daqui continua funcionando com `file.path` quando disponivel (ex.: em
+ * navegador) e, sem caminho real, avisa em vez de mandar so o nome do arquivo
+ * ao backend.
  */
 export function DropZone({ onScanned, onError, note }: Props) {
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  /**
+   * Extrai caminhos reais dos `File` recebidos. Devolve `null` quando ha
+   * `.jar` sem caminho (no Tauri isso significa que o arrasto deveria ter
+   * vindo pelo evento nativo, nao pelo HTML5 `drop`).
+   */
   const collectPaths = useCallback(
-    (files: FileList | File[]): string[] => {
+    (files: FileList | File[]): string[] | null => {
       const out: string[] = [];
+      let missingPath = false;
       for (const file of Array.from(files)) {
         if (!file.name.toLowerCase().endsWith('.jar')) {
           continue;
         }
         const maybePath = (file as File & { path?: string }).path;
-        out.push(maybePath && maybePath.length > 0 ? maybePath : file.name);
+        if (maybePath && maybePath.length > 0) {
+          out.push(maybePath);
+        } else {
+          missingPath = true;
+        }
+      }
+      if (missingPath) {
+        return null;
       }
       return out;
     },
@@ -59,24 +75,49 @@ export function DropZone({ onScanned, onError, note }: Props) {
     [onError, onScanned],
   );
 
+  const handleFiles = useCallback(
+    (files: FileList | File[]) => {
+      const paths = collectPaths(files);
+      if (paths === null) {
+        // Sem File.path (WebView2): o backend nativo trata o arrasto via
+        // `WindowEvent::DragDrop` e emite `drop-jars`. Nao mandamos so o nome
+        // do arquivo (geraria "jar nao encontrado").
+        if (isTauri) {
+          return;
+        }
+        // Navegador comum: `scanJars` cai no mock, que aceita o nome.
+        const names: string[] = [];
+        for (const file of Array.from(files)) {
+          if (file.name.toLowerCase().endsWith('.jar')) {
+            names.push(file.name);
+          }
+        }
+        void processPaths(names);
+        return;
+      }
+      void processPaths(paths);
+    },
+    [collectPaths, processPaths],
+  );
+
   const onDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
       event.preventDefault();
       setDragging(false);
-      void processPaths(collectPaths(event.dataTransfer.files));
+      handleFiles(event.dataTransfer.files);
     },
-    [collectPaths, processPaths],
+    [handleFiles],
   );
 
   const onPick = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
       const files = event.target.files;
       if (files) {
-        void processPaths(collectPaths(files));
+        handleFiles(files);
       }
       event.target.value = '';
     },
-    [collectPaths, processPaths],
+    [handleFiles],
   );
 
   return (
