@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 // `Manager` fornece `Builder::manage` e `AppHandle::state` (trait, nao tipo):
 // a importacao e OBRIGATORIA apesar de o nome nao aparecer como tipo.
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, EventTarget, Listener, Manager, RunEvent, WindowEvent};
 
 use crate::state::AppState;
 
@@ -24,6 +24,68 @@ use crate::state::AppState;
 pub const EVENT_DROP_JARS: &str = "drop-jars";
 /// Evento com um unico `String` (motivo quando nada aproveitavel foi solto).
 pub const EVENT_DROP_IGNORED: &str = "drop-jars-ignored";
+
+/// Janela alvo dos eventos de drop (label de `tauri.conf.json`).
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Publica `event` para o JS do WebView **e** para um listener JSON no lado
+/// Rust.
+///
+/// `app_handle.emit(...)` (sem alvo) so entrega a listeners globais, enquanto
+/// o `listen()` do JS registra eventos com alvo de janela; usar
+/// `app_handle.emit_to(EventTarget::AnyLabel { label }, ...)` alcanca os dois.
+/// O listener Rust e o fallback: mesmo que o JS nao receba, o resultado do
+/// drop e gravado no log persistido (`%LOCALAPPDATA%\local.horizons.launcher`).
+fn publish_drop_event(app: &tauri::AppHandle, event: &str, payload: &str) {
+    if let Err(err) = app.emit_to(
+        EventTarget::AnyLabel {
+            label: MAIN_WINDOW_LABEL.to_string(),
+        },
+        event,
+        payload.to_string(),
+    ) {
+        let state = app.state::<Arc<AppState>>();
+        state.push_log(
+            "inspector",
+            format!("[drop] falha ao emitir '{}': {}", event, err),
+        );
+    }
+}
+
+/// Registra, no setup do app, os listeners Rust que registram cada evento de
+/// drop no log persistido (diagnostico: aparece no arquivo mesmo sem o
+/// DevTools do WebView).
+fn register_drop_event_diagnostics(app: &tauri::AppHandle) {
+    let handle_jars = app.clone();
+    app.listen_any(EVENT_DROP_JARS, move |event| {
+        let state = handle_jars.state::<Arc<AppState>>();
+        let payload = event.payload();
+        let count = payload
+            .trim_start()
+            .strip_prefix('[')
+            .map(|rest| rest.matches("\"file_name\"").count())
+            .unwrap_or(0);
+        state.push_log(
+            "inspector",
+            format!(
+                "[drop] evento '{}' entregue ao listener Rust ({} entrada(s))",
+                EVENT_DROP_JARS, count
+            ),
+        );
+    });
+    let handle_ignored = app.clone();
+    app.listen_any(EVENT_DROP_IGNORED, move |event| {
+        let state = handle_ignored.state::<Arc<AppState>>();
+        state.push_log(
+            "inspector",
+            format!(
+                "[drop] evento '{}' entregue: {}",
+                EVENT_DROP_IGNORED,
+                event.payload()
+            ),
+        );
+    });
+}
 
 /// Handler de `WindowEvent::DragDrop`.
 ///
@@ -35,30 +97,96 @@ pub const EVENT_DROP_IGNORED: &str = "drop-jars-ignored";
 /// A inspecao (hash + Python por jar) e bloqueante, entao roda numa thread
 /// propria para o handler retornar na hora e nao travar a thread de UI/eventos
 /// enquanto o inspetor processa jars grandes; o `Arc<AppState>` e clone barato.
+///
+/// Todo evento de arrasto vira linha no log persistido (`[drop] ...`) para
+/// diagnostico: se o usuario soltar jars e nada aparecer, da para distinguir
+/// "o OLE nunca chamou o nosso IDropTarget" de "chegou mas falhou".
 fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
-    // `DragDropEvent` e `#[non_exhaustive]`: casar so `Drop` com `if let`.
-    if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-        let shared: Arc<AppState> = Arc::clone(window.state::<Arc<AppState>>().inner());
-        let app = window.app_handle().clone();
-        let paths = paths.clone();
-        std::thread::spawn(move || {
-            let dropped = commands::dropped_jar_paths(&paths);
-            if dropped.is_empty() {
+    let label = window.label().to_string();
+    // `DragDropEvent` e `#[non_exhaustive]`: casamos as variantes com `match`.
+    let WindowEvent::DragDrop(drag_event) = event else {
+        return;
+    };
+    let shared: Arc<AppState> = Arc::clone(window.state::<Arc<AppState>>().inner());
+    match drag_event {
+        tauri::DragDropEvent::Enter { paths, position } => {
+            shared.push_log(
+                "inspector",
+                format!(
+                    "[drop] Enter (janela '{}') em ({}, {}): {} caminho(s): {:?}",
+                    label,
+                    position.x,
+                    position.y,
+                    paths.len(),
+                    paths
+                ),
+            );
+        }
+        tauri::DragDropEvent::Leave => {
+            shared.push_log(
+                "inspector",
+                format!("[drop] Leave (janela '{}')", label),
+            );
+        }
+        tauri::DragDropEvent::Over { position } => {
+            // Over dispara continuamente (a cada pixel movido): nao loga
+            // para nao inundar o arquivo. Basta saber que o Enter chegou.
+            let _ = position;
+        }
+        tauri::DragDropEvent::Drop { paths, position } => {
+            let app = window.app_handle().clone();
+            let paths = paths.clone();
+            shared.push_log(
+                "inspector",
+                format!(
+                    "[drop] Drop (janela '{}') em ({}, {}): {} caminho(s)",
+                    label,
+                    position.x,
+                    position.y,
+                    paths.len()
+                ),
+            );
+            std::thread::spawn(move || {
+                let dropped = commands::dropped_jar_paths(&paths);
                 shared.push_log(
                     "inspector",
-                    format!("[drop] {} caminho(s) ignorado(s): nenhum .jar", paths.len()),
+                    format!(
+                        "[drop] {} caminho(s) solto(s) na janela; {} .jar valido(s)",
+                        paths.len(),
+                        dropped.len()
+                    ),
                 );
-                let _ = app.emit(EVENT_DROP_IGNORED, "Nenhum arquivo .jar solto na janela.");
-                return;
-            }
-            let entries = commands::scan_jar_paths(shared.as_ref(), dropped);
-            if let Err(err) = app.emit(EVENT_DROP_JARS, &entries) {
+                if dropped.is_empty() {
+                    shared.push_log(
+                        "inspector",
+                        format!("[drop] {} caminho(s) ignorado(s): nenhum .jar", paths.len()),
+                    );
+                    publish_drop_event(
+                        &app,
+                        EVENT_DROP_IGNORED,
+                        "Nenhum arquivo .jar solto na janela.",
+                    );
+                    return;
+                }
                 shared.push_log(
                     "inspector",
-                    format!("[drop] falha ao emitir evento: {}", err),
+                    format!("[drop] iniciando inspecao de {:?}", dropped),
                 );
-            }
-        });
+                let entries = commands::scan_jar_paths(shared.as_ref(), dropped);
+                shared.push_log(
+                    "inspector",
+                    format!("[drop] inspecao concluida: {} entrada(s)", entries.len()),
+                );
+                match serde_json::to_string(&entries) {
+                    Ok(json) => publish_drop_event(&app, EVENT_DROP_JARS, &json),
+                    Err(err) => shared.push_log(
+                        "inspector",
+                        format!("[drop] falha ao serializar resultado: {}", err),
+                    ),
+                }
+            });
+        }
+        _ => {}
     }
 }
 
@@ -91,6 +219,7 @@ pub fn run() {
         .manage(Arc::clone(&shared))
         .invoke_handler(tauri::generate_handler![
             commands::scan_jars,
+            commands::pick_jars,
             commands::get_status,
             commands::start_minecraft,
             commands::stop_minecraft,
@@ -121,6 +250,11 @@ pub fn run() {
                 if let Ok(mut slot) = shared.project_root.lock() {
                     *slot = root;
                 }
+                register_drop_event_diagnostics(_app.handle());
+                shared.push_log(
+                    "inspector",
+                    "[drop] listener nativo de drag-drop registrado pela janela".to_string(),
+                );
                 Ok(())
             }
         })

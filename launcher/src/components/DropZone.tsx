@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent, KeyboardEvent } from 'react';
-import { isTauri, scanJars } from '../api';
+import { isTauri, pickJars, scanJars } from '../api';
 import type { ModEntry } from '../types';
 
 interface Props {
@@ -120,6 +120,34 @@ export function DropZone({ onScanned, onError, note }: Props) {
     [handleFiles],
   );
 
+  /**
+   * Abre o seletor de arquivos nativo.
+   *
+   * No Tauri nao da para ler o caminho do `<input type=file>` (o `File.path`
+   * nao existe no WebView2), entao o dialogo nativo em Rust (`pick_jars`)
+   * devolve os caminhos absolutos e seguimos para a inspecao. No navegador,
+   * o `<input>` continua abrindo o seletor comum (modo simulado).
+   */
+  const openPicker = useCallback(async () => {
+    if (!isTauri) {
+      inputRef.current?.click();
+      return;
+    }
+    setBusy(true);
+    try {
+      const paths = await pickJars();
+      if (paths.length === 0) {
+        return;
+      }
+      const entries = await scanJars(paths);
+      onScanned(entries);
+    } catch (error) {
+      onError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }, [onError, onScanned]);
+
   return (
     <div
       className={`dropzone${dragging ? ' dropzone--active' : ''}`}
@@ -129,12 +157,13 @@ export function DropZone({ onScanned, onError, note }: Props) {
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
-      onClick={() => inputRef.current?.click()}
+      onClick={() => void openPicker()}
       role="button"
       tabIndex={0}
       onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
         if (event.key === 'Enter' || event.key === ' ') {
-          inputRef.current?.click();
+          event.preventDefault();
+          void openPicker();
         }
       }}
     >

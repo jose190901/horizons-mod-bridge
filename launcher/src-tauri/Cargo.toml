@@ -40,6 +40,14 @@ sha2 = "0.10"
 # usa apenas APIs estaveis desde a 0.5.
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 
+# Dialogo nativo de arquivos no Windows (GetOpenFileNameW/comdlg32).
+# windows-sys 0.61 ja esta na arvore de dependencias do Tauri.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Controls_Dialogs",
+] }
+
 [features]
 # `custom-protocol` e ligado pelo `tauri build`; nao mexer.
 custom-protocol = ["tauri/custom-protocol"]

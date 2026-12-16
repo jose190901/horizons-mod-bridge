@@ -234,6 +234,9 @@ impl AppState {
     /// Acrescenta uma linha a um stream de log, truncando o inicio se passar
     /// do limite. Nunca entra em pânico por lock envenenado.
     pub fn push_log(&self, stream: &str, line: String) {
+        if let Some(dir) = default_log_dir() {
+            append_persisted_line(&dir, Some(stream), &line);
+        }
         push_log_line(&self.logs, stream, line);
     }
 
@@ -242,6 +245,17 @@ impl AppState {
         let logs = lock_logs(&self.logs);
         logs.get(stream).cloned().unwrap_or_default()
     }
+
+        /// Todas as linhas de todos os streams, agrupadas em ordem cronologica de
+        /// insercao dentro de cada stream.
+        pub fn read_all_logs(&self) -> Vec<String> {
+            let logs = lock_logs(&self.logs);
+            let mut out: Vec<String> = Vec::new();
+            for (_, lines) in logs.iter() {
+                out.extend(lines.iter().cloned());
+            }
+            out
+        }
 }
 
 impl Default for AppState {
@@ -286,11 +300,98 @@ fn lock_logs(
 /// Escreve uma linha em um stream de log (livre de funcao e reutilizavel por
 /// threads, que recebem o `Arc<Mutex<...>>` clonado).
 pub fn push_log_line(logs: &Mutex<HashMap<String, Vec<String>>>, stream: &str, line: String) {
+    if let Some(dir) = default_log_dir() {
+        append_persisted_line(&dir, Some(stream), &line);
+    }
     let mut guard = lock_logs(logs);
     let buffer = guard.entry(stream.to_string()).or_default();
     buffer.push(line);
     if buffer.len() > AppState::MAX_LOG_LINES {
         let excess = buffer.len() - AppState::MAX_LOG_LINES;
         buffer.drain(0..excess);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Log persistido em disco (diagnostico)
+// ---------------------------------------------------------------------------
+
+/// Nome do arquivo de log, dentro do diretorio de dados do launcher.
+pub const LOG_FILE_NAME: &str = "horizons-launcher.log";
+
+/// Diretorio de dados do launcher (`%LOCALAPPDATA%\local.horizons.launcher`).
+///
+/// `None` quando o ambiente nao tem `LOCALAPPDATA` (ex.: testes unitarios),
+/// caso em que o log persistido fica desativado.
+pub fn default_log_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(base).join("local.horizons.launcher"))
+}
+
+/// Anexa uma linha ao arquivo de log persistido, se o diretorio existir (ou
+/// puder ser criado). Falhas de I/O sao silenciosas: log nunca derruba o app.
+pub fn append_persisted_line(dir: &std::path::Path, stream: Option<&str>, line: &str) {
+    use std::io::Write;
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        let _ = err;
+        return;
+    }
+    let path = dir.join(LOG_FILE_NAME);
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prefix = match stream {
+        Some(s) => format!("[{stamp}][{s}] "),
+        None => String::new(),
+    };
+    let _ = writeln!(file, "{prefix}{line}");
+}
+
+/// Le as ultimas `max_lines` linhas do log persistido (para diagnostico).
+pub fn read_persisted_log(max_lines: usize) -> Vec<String> {
+    let Some(dir) = default_log_dir() else {
+        return Vec::new();
+    };
+    let path = dir.join(LOG_FILE_NAME);
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(test)]
+mod persist_tests {
+    #[test]
+    fn appended_lines_are_tagged_with_stream_and_timestamp() {
+        let dir = std::env::temp_dir().join("horizons-test-persist-log");
+        let _ = std::fs::remove_dir_all(&dir);
+        super::append_persisted_line(&dir, Some("inspector"), "[drop] Enter: 1 caminho");
+        super::append_persisted_line(&dir, Some("java_host"), "host iniciado");
+        let path = dir.join(super::LOG_FILE_NAME);
+        let content = std::fs::read_to_string(&path).expect("log gravado");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("][inspector] [drop] Enter: 1 caminho"), "{:?}", lines[0]);
+        assert!(lines[0].starts_with('['), "{:?}", lines[0]);
+        assert!(lines[1].contains("][java_host] host iniciado"), "{:?}", lines[1]);
+        // Anexa sem sobrescrever.
+        super::append_persisted_line(&dir, Some("inspector"), "terceira");
+        let again = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(again.lines().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

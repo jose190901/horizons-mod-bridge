@@ -62,6 +62,173 @@ pub fn scan_jars(
     Ok(scan_jar_paths(shared.as_ref(), paths))
 }
 
+/// `pick_jars()` — abre o dialogo nativo de arquivos (Windows) para escolher
+/// um ou mais `.jar` e devolve os caminhos absolutos.
+///
+/// No WebView2 o `File` do `<input type=file>` nao traz `path`, entao o
+/// frontend nao consegue chamar `scan_jars` com o caminho real; o dialogo
+/// nativo resolve isso. Retorna lista vazia quando o usuario cancela.
+///
+/// A API `GetOpenFileNameW` (comdlg32) roda em uma thread propria: ela abre
+/// um modal e bomba mensagens ate o usuario escolher.
+#[tauri::command]
+pub async fn pick_jars() -> Result<Vec<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(open_jar_dialog)
+        .await
+        .map_err(|err| format!("falha ao abrir o seletor de arquivos: {}", err))?;
+    picked
+}
+
+#[cfg(target_os = "windows")]
+fn open_jar_dialog() -> Result<Vec<String>, String> {
+    open_jar_dialog_windows()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_jar_dialog() -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "windows")]
+fn open_jar_dialog_windows() -> Result<Vec<String>, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+        OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    // Filtro: "Mods (.jar)\0*.jar\0Todos os arquivos\0*.*\0\0".
+    const FILTER: &[u16] = &[
+        b'M' as u16, b'o' as u16, b'd' as u16, b's' as u16, b' ' as u16, b'(' as u16,
+        b'.' as u16, b'j' as u16, b'a' as u16, b'r' as u16, b')' as u16, 0,
+        b'*' as u16, b'.' as u16, b'j' as u16, b'a' as u16, b'r' as u16, 0,
+        b'T' as u16, b'o' as u16, b'd' as u16, b'o' as u16, b's' as u16, b' ' as u16,
+        b'o' as u16, b's' as u16, b' ' as u16, b'a' as u16, b'r' as u16, b'q' as u16,
+        b'u' as u16, b'i' as u16, b'v' as u16, b'o' as u16, b's' as u16, 0,
+        b'*' as u16, b'.' as u16, b'*' as u16, 0,
+        0,
+    ];
+    let title: Vec<u16> = "Selecionar mods .jar"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let ext: Vec<u16> = "jar".encode_utf16().chain(std::iter::once(0)).collect();
+
+    // 32 KiB: caminho por arquivo e' curto, mas varios jars selecionados de
+    // uma vez cabem com folga (o limite do GetOpenFileNameW e' ~64 KiB).
+    let mut buffer = vec![0u16; 32 * 1024];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = std::ptr::null_mut() as HWND;
+    ofn.lpstrFilter = FILTER.as_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrDefExt = ext.as_ptr();
+    ofn.Flags = OFN_EXPLORER
+        | OFN_ALLOWMULTISELECT
+        | OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_HIDEREADONLY;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        let err = unsafe { CommDlgExtendedError() };
+        if err == 0 {
+            // Usuario cancelou.
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "o dialogo de arquivos falhou (codigo 0x{:X})",
+            err
+        ));
+    }
+    Ok(parse_open_file_names(&buffer))
+}
+
+#[cfg(test)]
+mod pick_tests {
+    // O parser e' puro e independe do Windows: testamos em qualquer alvo.
+    fn widen(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn single_file_buffer_is_returned_as_is() {
+        let mut buf = widen("C:\\mods\\jei.jar");
+        buf.extend([0u16, 0u16]);
+        assert_eq!(
+            super::parse_open_file_names(&buf),
+            vec!["C:\\mods\\jei.jar".to_string()]
+        );
+    }
+
+    #[test]
+    fn multi_file_buffer_joins_directory_and_names() {
+        let mut buf = widen("C:\\mods");
+        buf.push(0);
+        buf.extend(widen("jei.jar"));
+        buf.push(0);
+        buf.extend(widen("sodium.jar"));
+        buf.push(0);
+        buf.push(0);
+        assert_eq!(
+            super::parse_open_file_names(&buf),
+            vec![
+                "C:\\mods\\jei.jar".to_string(),
+                "C:\\mods\\sodium.jar".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_buffer_returns_no_files() {
+        assert!(super::parse_open_file_names(&[0u16, 0u16]).is_empty());
+    }
+}
+
+/// Interpreta o buffer do `GetOpenFileNameW` com `OFN_EXPLORER` +
+/// `OFN_ALLOWMULTISELECT`.
+///
+/// - Um arquivo: `"C:\dir\a.jar\0\0"` -> `["C:\dir\a.jar"]`.
+/// - Vários: `"C:\dir\0a.jar\0b.jar\0\0"` -> `["C:\dir\a.jar", "C:\dir\b.jar"]`.
+fn parse_open_file_names(buffer: &[u16]) -> Vec<String> {
+    impl_parse(buffer)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn impl_parse(buffer: &[u16]) -> Vec<String> {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let first = String::from_utf16_lossy(&buffer[..end]);
+    let rest = &buffer[end.min(buffer.len())..];
+    // Ha mais itens depois do primeiro NUL? Entao `first` e' o diretorio.
+    let mut names: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    for (i, &c) in rest.iter().enumerate() {
+        if c == 0 {
+            if i > start {
+                names.push(String::from_utf16_lossy(&rest[start..i]));
+            }
+            start = i + 1;
+        }
+    }
+    if names.is_empty() {
+        if first.is_empty() {
+            Vec::new()
+        } else {
+            vec![first]
+        }
+    } else {
+        let dir = std::path::Path::new(&first);
+        names
+            .into_iter()
+            .map(|name| dir.join(name).to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
 /// Logica de `scan_jars` sem o wrapper de comando.
 ///
 /// Usada tambem pelo handler nativo de drag-and-drop (`lib.rs`), onde os

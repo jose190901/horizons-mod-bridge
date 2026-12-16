@@ -46,6 +46,14 @@ export function scanJars(paths: string[]): Promise<ModEntry[]> {
   return call<ModEntry[]>('scan_jars', { paths });
 }
 
+/**
+ * Abre o dialogo de arquivos nativo para escolher `.jar` (multiplos).
+ * Devolve os caminhos absolutos escolhidos (vazio se o usuario cancelar).
+ */
+export function pickJars(): Promise<string[]> {
+  return call<string[]>('pick_jars', undefined);
+}
+
 export function getStatus(): Promise<AppStatus> {
   return call<AppStatus>('get_status', undefined);
 }
@@ -221,6 +229,8 @@ function browserMock(command: string, args: InvokeArgs): unknown {
         return { ...base, path, file_name: fileName };
       });
     }
+    case 'pick_jars':
+      return [];
     case 'start_minecraft':
       mockMinecraftRunning = true;
       mockLog.push('[minecraft] (simulado) cliente Rust iniciado');

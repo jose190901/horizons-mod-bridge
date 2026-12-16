@@ -259,8 +259,10 @@ pub fn resolve_minecraft_binary(
         return Err(ProcessError::NotFound {
             what: "binario do Minecraft em Rust".to_string(),
             hint: format!(
-                "Esperado em um destes caminhos: {}. Compile o cliente Rust antes de \
-                 iniciar, ou defina HORIZONS_MINECRAFT_BIN.",
+                "Este projeto ainda nao inclui um cliente Minecraft em Rust (nao ha \
+                 crate binario `horizons-client`). Use o Minecraft Java 1.20.1 + \
+                 Horizons Host + Ponte, ou defina HORIZONS_MINECRAFT_BIN apontando \
+                 para um cliente compilado. Caminhos procurados: {}.",
                 expected.join(", ")
             ),
         });
@@ -804,5 +806,19 @@ mod tests {
         let err = resolve_minecraft_binary(None, Some("no-such-binary.exe"))
             .expect_err("deveria falhar");
         assert!(matches!(err, ProcessError::NotFound { .. }));
+    }
+
+    #[test]
+    fn missing_rust_client_hint_explains_no_client_exists_yet() {
+        let dir = std::env::temp_dir().join("horizons-test-missing-rust-client");
+        let _ = std::fs::create_dir_all(&dir);
+        let err = resolve_minecraft_binary(Some(&dir), None).expect_err("deveria falhar");
+        let ProcessError::NotFound { hint, .. } = err else {
+            panic!("esperava NotFound");
+        };
+        assert!(hint.contains("HORIZONS_MINECRAFT_BIN"), "hint: {hint}");
+        assert!(hint.contains("Horizons Host"), "hint: {hint}");
+        assert!(hint.contains("horizons-client"), "hint: {hint}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
