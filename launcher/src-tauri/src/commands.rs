@@ -414,7 +414,15 @@ pub fn get_status(state: State<'_, SharedState>) -> Result<AppStatus, String> {
     })
 }
 
-/// `start_minecraft()` — inicia o cliente Rust.
+/// `start_minecraft()` — inicia o cliente Rust se existir; caso contrario,
+/// sobe o Minecraft Java (1.20.1 Forge/Fabric instalado no `.minecraft` do usuario).
+///
+/// Ordem:
+/// 1. `HORIZONS_MINECRAFT_BIN` / binario `horizons-client.exe` encontrado;
+/// 2. Minecraft Java (`HORIZONS_MINECRAFT_DIR` > `%APPDATA%\.minecraft`),
+///    versao `HORIZONS_MINECRAFT_VERSION` > perfil Forge 1.20.1 > Fabric
+///    > `1.20.1`.
+/// Se nenhum dos dois existir, devolve a mensagem do Java (o caminho real).
 #[tauri::command]
 pub fn start_minecraft(
     state: State<'_, SharedState>,
@@ -429,21 +437,70 @@ pub fn start_minecraft(
         guard.clone()
     };
 
-    let binary = process_manager::resolve_minecraft_binary(
+    if let Ok(binary) = process_manager::resolve_minecraft_binary(
         root.as_deref(),
         settings.minecraft_binary.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+    ) {
+        let started = process_manager::start_minecraft(&shared, &binary, &[])
+            .map_err(|e| e.to_string())?;
+        return Ok(format!(
+            "Minecraft (Rust) iniciado (pid {}).",
+            started
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "desconhecido".to_string())
+        ));
+    }
 
-    let started = process_manager::start_minecraft(&shared, &binary, &[])
+    start_java_minecraft_flow(&shared, &settings)
+}
+
+/// Sobe o Minecraft Java (vanilla/Fabric/Forge) a partir do `.minecraft`.
+fn start_java_minecraft_flow(
+    shared: &SharedState,
+    settings: &crate::state::LauncherSettings,
+) -> Result<String, String> {
+    use crate::java_minecraft as jm;
+
+    let mc_dir = jm::resolve_minecraft_dir(settings.minecraft_dir.as_deref());
+    let explicit_version = settings
+        .minecraft_version
+        .clone()
+        .or_else(|| std::env::var("HORIZONS_MINECRAFT_VERSION").ok().filter(|v| !v.trim().is_empty()));
+    let version_id = jm::choose_version_id(&mc_dir, explicit_version.as_deref())
+        .map_err(|e| e.to_string())?;
+    let opts = jm::LaunchOptions {
+        username: std::env::var("HORIZONS_MINECRAFT_PLAYER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "Player".to_string()),
+        max_memory_mb: std::env::var("HORIZONS_MINECRAFT_MEMORY_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok()),
+        resolution: None,
+        ..jm::LaunchOptions::default()
+    };
+    let opts = jm::LaunchOptions {
+        uuid: jm::offline_uuid(&opts.username),
+        ..opts
+    };
+    let plan = jm::build_launch_plan(&mc_dir, &version_id, &opts)
+        .map_err(|e| e.to_string())?;
+    let java = jm::resolve_java_minecraft(settings.java_binary.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let started = process_manager::start_java_minecraft(shared, &java, &plan)
         .map_err(|e| e.to_string())?;
 
     Ok(format!(
-        "Minecraft iniciado (pid {}).",
+        "Minecraft {} iniciado (pid {}). A janela do jogo abre em alguns segundos. \
+         Modo offline (usuario '{}').",
+        plan.version_id,
         started
             .pid
             .map(|p| p.to_string())
-            .unwrap_or_else(|| "desconhecido".to_string())
+            .unwrap_or_else(|| "desconhecido".to_string()),
+        opts.username
     ))
 }
 

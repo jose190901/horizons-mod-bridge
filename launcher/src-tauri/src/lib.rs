@@ -6,6 +6,7 @@
 pub mod bridge_monitor;
 pub mod commands;
 pub mod inspector;
+pub mod java_minecraft;
 pub mod manifest;
 pub mod process_manager;
 pub mod scanner;

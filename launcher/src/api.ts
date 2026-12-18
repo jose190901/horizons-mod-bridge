@@ -233,11 +233,11 @@ function browserMock(command: string, args: InvokeArgs): unknown {
       return [];
     case 'start_minecraft':
       mockMinecraftRunning = true;
-      mockLog.push('[minecraft] (simulado) cliente Rust iniciado');
+      mockLog.push('[minecraft] (simulado) Minecraft Java iniciado');
       return 'Simulado: Minecraft iniciado.';
     case 'stop_minecraft':
       mockMinecraftRunning = false;
-      mockLog.push('[minecraft] (simulado) cliente Rust encerrado');
+      mockLog.push('[minecraft] (simulado) Minecraft Java encerrado');
       return 'Simulado: Minecraft encerrado.';
     case 'start_java_host':
       mockJavaRunning = true;

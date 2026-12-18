@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::inspector::hide_console_window;
 use crate::state::{
-    log_key_bridge, log_key_java_host, log_key_minecraft, push_log_line, AppState,
+    log_key_bridge, log_key_java_host, log_key_minecraft, AppState,
     LauncherSettings, ProcessState, ProcessStatus, SharedState,
 };
 
@@ -504,6 +504,97 @@ pub fn start_minecraft(
     })
 }
 
+/// Inicia o Minecraft Java 1.20.1 (vanilla ou Fabric/Forge) com um plano ja
+/// montado por `java_minecraft::build_launch_plan`.
+///
+/// O processo e registrado em `KEY_MINECRAFT` exatamente como o cliente Rust,
+/// entao "Parar", status/PID/uptime e logs funcionam igual.
+pub fn start_java_minecraft(
+    state: &Arc<AppState>,
+    java_binary: &Path,
+    plan: &crate::java_minecraft::LaunchPlan,
+) -> Result<StartedProcess, ProcessError> {
+    ensure_not_running(state, KEY_MINECRAFT)?;
+
+    let mut cmd = Command::new(java_binary);
+    for arg in plan.command_args() {
+        cmd.arg(arg);
+    }
+    cmd.current_dir(&plan.game_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console_window(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| ProcessError::Spawn {
+        what: format!("Minecraft Java (via '{}')", java_binary.display()),
+        message: e.to_string(),
+    })?;
+
+    let pid = child.id();
+    let log_stream = log_key_minecraft();
+    state.push_log(
+        &log_stream,
+        format!(
+            "[processo] Minecraft Java iniciado (pid {}), versao={}, java={}, \
+             {} jar(s) no classpath",
+            pid,
+            plan.version_id,
+            java_binary.display(),
+            plan.classpath.len()
+        ),
+    );
+    state.push_log(
+        &log_stream,
+        format!(
+            "[processo] main={} gameDir={} natives={}",
+            plan.main_class,
+            plan.game_dir.display(),
+            plan.natives_dir.display()
+        ),
+    );
+
+    let stop_signal = Arc::new(AtomicBool::new(false));
+    if let Some(stdout) = child.stdout.take() {
+        spawn_reader(
+            Arc::clone(state),
+            log_stream.clone(),
+            stdout,
+            ReaderTarget::LogOnly,
+        );
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_reader(
+            Arc::clone(state),
+            log_stream.clone(),
+            stderr,
+            ReaderTarget::LogOnly,
+        );
+    }
+
+    {
+        let mut processes = lock_processes(state);
+        processes.insert(
+            KEY_MINECRAFT.to_string(),
+            ManagedProcess {
+                key: KEY_MINECRAFT.to_string(),
+                child,
+                pid: Some(pid),
+                started_at_ms: now_ms(),
+                started_instant: Instant::now(),
+                exit_code: None,
+                stop_signal,
+                log_stream: log_stream.clone(),
+            },
+        );
+    }
+
+    Ok(StartedProcess {
+        pid: Some(pid),
+        log_stream,
+    })
+}
+
 /// Falha com `AlreadyRunning` se houver processo vivo com esta chave.
 fn ensure_not_running(state: &AppState, key: &str) -> Result<(), ProcessError> {
     let mut processes = lock_processes(state);
@@ -663,11 +754,11 @@ fn spawn_reader<R: Read + Send + 'static>(
                             Ok(mut guard) => guard.push(trimmed),
                             Err(poisoned) => poisoned.into_inner().push(trimmed),
                         }
-                        push_log_line(&state.logs, &log_key_bridge(), masked.clone());
-                        push_log_line(&state.logs, &log_stream, masked);
+                        state.push_log(&log_key_bridge(), masked.clone());
+                        state.push_log(&log_stream, masked);
                         continue;
                     }
-                    push_log_line(&state.logs, &log_stream, trimmed);
+                    state.push_log(&log_stream, trimmed);
                 }
                 Err(_) => break,
             }

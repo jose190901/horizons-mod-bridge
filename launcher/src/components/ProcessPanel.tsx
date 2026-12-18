@@ -85,11 +85,11 @@ export function ProcessPanel({
       </header>
 
       <div className="process-grid">
-        {/* Minecraft em Rust */}
+        {/* Minecraft (cliente Rust ou Java instalado) */}
         <article className="process-card">
           <div className="process-card__head">
             <span className={`dot ${stateClass(minecraft)}`} aria-hidden="true" />
-            <h3>Minecraft (Rust)</h3>
+            <h3>Minecraft (Java)</h3>
           </div>
           <dl className="kv">
             <dt>Estado</dt>

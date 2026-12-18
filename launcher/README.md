@@ -130,7 +130,7 @@ launcher/src-tauri/             # backend Rust
 | ------- | ---------- | --------- |
 | `scan_jars` | `(paths: string[]) -> ModEntry[]` | inspeciona cada `.jar` (aceita diretórios) |
 | `get_status` | `() -> AppStatus` | snapshot de processos, ponte e mods |
-| `start_minecraft` | `() -> string` | inicia o cliente Rust |
+| `start_minecraft` | `() -> string` | inicia o cliente Rust; se não existir, lança o Minecraft Java instalado (Forge 1.20.1 > Fabric > vanilla) |
 | `stop_minecraft` | `() -> string` | encerra o cliente (kill) |
 | `start_java_host` | `() -> string` | inicia `java -jar …horizons-host.jar` |
 | `stop_java_host` | `() -> string` | encerra o host Java |
@@ -150,6 +150,10 @@ cwd). Se quiser fixar ou apontar caminhos:
 | -------- | ------ |
 | `HORIZONS_PROJECT_ROOT` | raiz do projeto |
 | `HORIZONS_MINECRAFT_BIN` | binário do cliente Rust |
+| `HORIZONS_MINECRAFT_DIR` | pasta `.minecraft` (padrão `%APPDATA%\.minecraft`) |
+| `HORIZONS_MINECRAFT_VERSION` | id da versão/perfil a lançar (ex.: `1.20.1-forge-47.4.29`) |
+| `HORIZONS_MINECRAFT_PLAYER` | nome do jogador no modo offline (padrão `Player`) |
+| `HORIZONS_MINECRAFT_MEMORY_MB` | memória máxima da JVM em MB |
 | `HORIZONS_JAVA` | interpreter `java` |
 | `HORIZONS_JAVA_HOST_JAR` | jar do host da ponte |
 | `HORIZONS_INSPECTOR` | script Python do inspetor |

@@ -161,6 +161,10 @@ pub struct LauncherSettings {
     pub python_binary: Option<String>,
     /// Argumentos extras repassados ao host Java.
     pub java_host_args: Vec<String>,
+    /// Pasta `.minecraft` usada pelo Minecraft Java (`HORIZONS_MINECRAFT_DIR`).
+    pub minecraft_dir: Option<String>,
+    /// Versao do Minecraft Java a lancar (`HORIZONS_MINECRAFT_VERSION`).
+    pub minecraft_version: Option<String>,
 }
 
 impl LauncherSettings {
@@ -175,6 +179,8 @@ impl LauncherSettings {
             inspector_script: env("HORIZONS_INSPECTOR"),
             python_binary: env("HORIZONS_PYTHON"),
             java_host_args: Vec::new(),
+            minecraft_dir: env("HORIZONS_MINECRAFT_DIR"),
+            minecraft_version: env("HORIZONS_MINECRAFT_VERSION"),
         }
     }
 }
@@ -299,10 +305,10 @@ fn lock_logs(
 
 /// Escreve uma linha em um stream de log (livre de funcao e reutilizavel por
 /// threads, que recebem o `Arc<Mutex<...>>` clonado).
+///
+/// Apenas o buffer em memoria: a persistencia em disco acontece em
+/// `AppState::push_log`, que tambem chama esta funcao (nao duplicar aqui).
 pub fn push_log_line(logs: &Mutex<HashMap<String, Vec<String>>>, stream: &str, line: String) {
-    if let Some(dir) = default_log_dir() {
-        append_persisted_line(&dir, Some(stream), &line);
-    }
     let mut guard = lock_logs(logs);
     let buffer = guard.entry(stream.to_string()).or_default();
     buffer.push(line);
